@@ -9,7 +9,7 @@
     "node": ">=20"
   },
   "allowScripts": {
-    "node-pty@1.1.0": true
+    "node-pty": true
   },
   "scripts": {
     "start": "node server.js",
