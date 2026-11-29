@@ -15,6 +15,7 @@ const LATEST_URL = "https://registry.npmjs.org/9router/latest";
 const STARTUP_TIMEOUT_MS = 90_000;
 const REQUEST_TIMEOUT_MS = 15_000;
 const REWRITE_LIMIT = 8 * 1024 * 1024;
+const WREQ_JS_VERSION = "^3.2.0";
 
 const newSecret = () => crypto.randomBytes(32).toString("hex");
 const newPassword = () => crypto.randomBytes(18).toString("base64url");
@@ -108,6 +109,40 @@ export async function resolveLatestVersion(fetchImpl = globalThis.fetch) {
 }
 
 /**
+ * 9router loads wreq-js on demand from <DATA_DIR>/runtime for opencode requests.
+ * Preinstall it so the first model request never triggers a nested npm install
+ * and the allowScripts policy in this repo does not have to cover that separate
+ * runtime project.
+ */
+async function ensureWreqJs(installDir, npmEnv, spawnProcess, log) {
+  const runtimeDir = path.join(installDir, "data", "runtime");
+  const packagePath = path.join(runtimeDir, "package.json");
+  const modulePath = path.join(runtimeDir, "node_modules", "wreq-js", "package.json");
+  if (fsSync.existsSync(modulePath)) return;
+
+  await fs.mkdir(runtimeDir, { recursive: true });
+  if (!fsSync.existsSync(packagePath)) {
+    await fs.writeFile(
+      packagePath,
+      `${JSON.stringify({ name: "9router-runtime", private: true }, null, 2)}\n`,
+    );
+  }
+  log(`[9router] installing wreq-js into ${runtimeDir}`);
+  try {
+    await runCommand(
+      process.platform === "win32" ? "npm.cmd" : "npm",
+      ["install", "--global=false", "--no-audit", "--no-fund", "--prefer-online", `wreq-js@${WREQ_JS_VERSION}`],
+      { cwd: runtimeDir, env: npmEnv, stdio: "ignore" },
+      spawnProcess,
+    );
+    log("[9router] wreq-js ready");
+  } catch (error) {
+    // Other providers work without it; do not take the whole gateway down.
+    log(`[9router] could not preinstall wreq-js: ${error.message}`);
+  }
+}
+
+/**
  * Install the published npm package into HOME so ptygate never needs a global
  * npm prefix. An existing install is reused when it matches the pinned version
  * or when update checks are explicitly disabled.
@@ -125,6 +160,20 @@ export async function prepareInstall(installDir, options = {}) {
   const statePath = path.join(installDir, "install.json");
 
   await fs.mkdir(installDir, { recursive: true });
+  const tmpDir = path.join(path.dirname(installDir), "tmp");
+  await fs.mkdir(tmpDir, { recursive: true }).catch(() => {});
+  const npmEnv = {
+    ...env,
+    DATA_DIR: path.join(installDir, "data"),
+    TMPDIR: env.TMPDIR || tmpDir,
+    npm_config_cache: env.npm_config_cache || path.join(path.dirname(installDir), ".npm"),
+    npm_config_audit: "false",
+    npm_config_fund: "false",
+  };
+  const finish = async (result) => {
+    await ensureWreqJs(installDir, npmEnv, spawnProcess, log);
+    return result;
+  };
   const packagePath = path.join(installDir, "package.json");
   if (!fsSync.existsSync(packagePath)) {
     await fs.writeFile(
@@ -139,7 +188,7 @@ export async function prepareInstall(installDir, options = {}) {
     () => false,
   );
   if (installed && skipUpdate) {
-    return { cwd: path.dirname(serverPath), serverPath, version: state.version || requested };
+    return finish({ cwd: path.dirname(serverPath), serverPath, version: state.version || requested });
   }
 
   let version = requested;
@@ -158,19 +207,9 @@ export async function prepareInstall(installDir, options = {}) {
     (versionCheckFailed || (state.arch === process.arch && state.version === version));
 
   if (upToDate) {
-    return { cwd: path.dirname(serverPath), serverPath, version: state.version || version };
+    return finish({ cwd: path.dirname(serverPath), serverPath, version: state.version || version });
   }
 
-  const tmpDir = path.join(path.dirname(installDir), "tmp");
-  await fs.mkdir(tmpDir, { recursive: true }).catch(() => {});
-  const npmEnv = {
-    ...env,
-    DATA_DIR: path.join(installDir, "data"),
-    TMPDIR: env.TMPDIR || tmpDir,
-    npm_config_cache: env.npm_config_cache || path.join(path.dirname(installDir), ".npm"),
-    npm_config_audit: "false",
-    npm_config_fund: "false",
-  };
   log(`[9router] installing 9router@${version} into ${installDir}`);
   let reused = false;
   try {
@@ -194,7 +233,7 @@ export async function prepareInstall(installDir, options = {}) {
   };
   await fs.writeFile(statePath, `${JSON.stringify(state, null, 2)}\n`);
   log(`[9router] installed 9router@${installedVersion}`);
-  return { cwd: path.dirname(serverPath), serverPath, version: installedVersion };
+  return finish({ cwd: path.dirname(serverPath), serverPath, version: installedVersion });
 }
 
 async function freeLoopbackPort() {
