@@ -104,6 +104,9 @@ test("prepareInstall reuses a matching installation without running npm", async 
     path.join(installDir, "install.json"),
     JSON.stringify({ version: "0.5.119", arch: process.arch }),
   );
+  const wreqPath = path.join(installDir, "data", "runtime", "node_modules", "wreq-js", "package.json");
+  await fs.mkdir(path.dirname(wreqPath), { recursive: true });
+  await fs.writeFile(wreqPath, "{}");
 
   let spawned = 0;
   const result = await prepareInstall(installDir, {
@@ -116,12 +119,52 @@ test("prepareInstall reuses a matching installation without running npm", async 
   assert.equal(spawned, 0);
 });
 
+test("prepareInstall preinstalls wreq-js into the runtime dir", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ninerouter-wreq-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const installDir = path.join(root, "install");
+  const serverPath = path.join(installDir, "node_modules", "9router", "app", "custom-server.js");
+  await fs.mkdir(path.dirname(serverPath), { recursive: true });
+  await fs.writeFile(serverPath, "// installed\n");
+  await fs.writeFile(
+    path.join(installDir, "install.json"),
+    JSON.stringify({ version: "0.5.123", arch: process.arch }),
+  );
+
+  const calls = [];
+  const result = await prepareInstall(installDir, {
+    env: { NINEROUTER_SKIP_UPDATE: "1" },
+    spawnProcess: (_command, args) => {
+      calls.push(args);
+      const child = new EventEmitter();
+      setImmediate(async () => {
+        const wreqPath = path.join(installDir, "data", "runtime", "node_modules", "wreq-js", "package.json");
+        await fs.mkdir(path.dirname(wreqPath), { recursive: true });
+        await fs.writeFile(wreqPath, "{}");
+        child.emit("exit", 0);
+      });
+      return child;
+    },
+    log() {},
+  });
+
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].includes("--global=false"));
+  assert.ok(calls[0].some((arg) => arg.startsWith("wreq-js@")));
+  assert.match(
+    await fs.readFile(path.join(installDir, "data", "runtime", "package.json"), "utf8"),
+    /"name": "9router-runtime"/,
+  );
+  assert.equal(result.version, "0.5.123");
+});
+
 test("prepareInstall resolves npm latest to a concrete version before installing", async (t) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "ninerouter-latest-"));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const installDir = path.join(root, "install");
   const serverPath = path.join(installDir, "node_modules", "9router", "app", "custom-server.js");
   let installArgs;
+  let wreqArgs;
   let fetched = 0;
 
   const result = await prepareInstall(installDir, {
@@ -132,11 +175,18 @@ test("prepareInstall resolves npm latest to a concrete version before installing
       return { ok: true, json: async () => ({ version: "9.9.9" }) };
     },
     spawnProcess: (_command, args) => {
-      installArgs = args;
+      if (args.some((arg) => arg.startsWith("wreq-js@"))) wreqArgs = args;
+      else installArgs = args;
       const child = new EventEmitter();
       setImmediate(async () => {
-        await fs.mkdir(path.dirname(serverPath), { recursive: true });
-        await fs.writeFile(serverPath, "// installed\n");
+        if (wreqArgs === args) {
+          const wreqPath = path.join(installDir, "data", "runtime", "node_modules", "wreq-js", "package.json");
+          await fs.mkdir(path.dirname(wreqPath), { recursive: true });
+          await fs.writeFile(wreqPath, "{}");
+        } else {
+          await fs.mkdir(path.dirname(serverPath), { recursive: true });
+          await fs.writeFile(serverPath, "// installed\n");
+        }
         child.emit("exit", 0);
       });
       return child;
@@ -146,6 +196,7 @@ test("prepareInstall resolves npm latest to a concrete version before installing
 
   assert.equal(fetched, 1);
   assert.ok(installArgs.includes("9router@9.9.9"));
+  assert.ok(wreqArgs.some((arg) => arg.startsWith("wreq-js@")));
   assert.equal(result.version, "9.9.9");
   assert.match(
     await fs.readFile(path.join(installDir, "install.json"), "utf8"),
