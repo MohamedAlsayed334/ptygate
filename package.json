@@ -8,6 +8,9 @@
   "engines": {
     "node": ">=20"
   },
+  "allowScripts": {
+    "node-pty": true
+  },
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
