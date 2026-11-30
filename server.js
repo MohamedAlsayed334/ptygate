@@ -56,6 +56,13 @@ const services = {
         terminalWebSocket: (req, socket, head) => wsHandler.terminalHandler(req, socket, head),
       };
     }
+    if (id === "mcp") {
+      return {
+        authManager,
+        ptyManager,
+        normalizeIp,
+      };
+    }
     return {};
   },
 };
