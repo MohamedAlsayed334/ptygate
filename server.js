@@ -60,6 +60,13 @@ const services = {
     if (id === "deepseek-harness") {
       return { authManager, parseCookies };
     }
+    if (id === "mcp") {
+      return {
+        authManager,
+        ptyManager,
+        normalizeIp,
+      };
+    }
     return {};
   },
 };

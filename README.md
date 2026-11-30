@@ -36,6 +36,7 @@ by the browser: HTTPS and permission are generally required for toolbar paste.
 
 - `npm start` — start the web terminal (normal hosting command).
 - `npm run dev` — start with automatic restarts while editing locally.
+- `npm test` — run the unit tests (`node --test`).
 
 The app uses `express`, `ws`, `node-pty`, `@xterm/xterm`, and
 `@xterm/addon-fit`. `node-pty` is native software, so install dependencies on
@@ -84,3 +85,138 @@ experimental and can execute model-generated commands/plugins and access files,
 credentials and the network available to its process. The ptygate login gate
 does not sandbox those capabilities. Use a private deployment and avoid placing
 untrusted workloads or sensitive credentials in the same container.
+
+## MCP Server (`/mcp`)
+
+`ptygate` exposes a Streamable HTTP [Model Context Protocol (MCP)](https://modelcontextprotocol.io/)
+server at `/mcp` on the same port and token as the web terminal (`TERMINAL_TOKEN`).
+Any AI agent that supports remote HTTP MCP servers can run commands and manage
+PTY sessions in the container without SSH.
+
+- **Endpoint:** `https://<your-host>/mcp` (or `http://<host>:<port>/mcp` if not behind HTTPS)
+- **Health check:** `GET /mcp/healthz`
+- **Auth header:** `Authorization: Bearer <TERMINAL_TOKEN>`
+- **Tools:** `exec`, `pty_open`, `pty_write`, `pty_read`, `pty_resize`, `pty_close`, `pty_list`, `container_info`
+
+### 1. Quick verification with `curl`
+
+After deploying and starting `ptygate`, verify `/mcp/healthz` and `tools/list`:
+
+```sh
+curl -s https://<your-host>/mcp/healthz
+
+curl -s -X POST https://<your-host>/mcp \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer <TERMINAL_TOKEN>" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+```
+
+Test running a real command through `exec`:
+
+```sh
+curl -s -X POST https://<your-host>/mcp \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer <TERMINAL_TOKEN>" \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"exec","arguments":{"command":"uname -a && pwd"}}}'
+```
+
+### 2. Configure in AI agents
+
+#### Antigravity
+
+In Antigravity's MCP config (`~/.gemini/antigravity/mcp_config.json`, or via
+**MCP Servers → Manage MCP Servers → View raw config**):
+
+```json
+{
+  "mcpServers": {
+    "ptygate": {
+      "serverUrl": "https://<your-host>/mcp",
+      "headers": {
+        "Authorization": "Bearer <TERMINAL_TOKEN>"
+      }
+    }
+  }
+}
+```
+
+#### Claude Code
+
+Run in your terminal:
+
+```sh
+claude mcp add --transport http ptygate https://<your-host>/mcp \
+  --header "Authorization: Bearer <TERMINAL_TOKEN>"
+```
+
+Or add `.mcp.json` in a project:
+
+```json
+{
+  "mcpServers": {
+    "ptygate": {
+      "type": "http",
+      "url": "https://<your-host>/mcp",
+      "headers": {
+        "Authorization": "Bearer <TERMINAL_TOKEN>"
+      }
+    }
+  }
+}
+```
+
+#### Cursor
+
+Add to `~/.cursor/mcp.json` (or `.cursor/mcp.json` in a project):
+
+```json
+{
+  "mcpServers": {
+    "ptygate": {
+      "url": "https://<your-host>/mcp",
+      "headers": {
+        "Authorization": "Bearer <TERMINAL_TOKEN>"
+      }
+    }
+  }
+}
+```
+
+#### OpenCode
+
+Add to `opencode.json`:
+
+```json
+{
+  "mcp": {
+    "ptygate": {
+      "type": "remote",
+      "url": "https://<your-host>/mcp",
+      "headers": {
+        "Authorization": "Bearer <TERMINAL_TOKEN>"
+      }
+    }
+  }
+}
+```
+
+#### Clients that only support local `stdio` MCP
+
+Use `mcp-remote` as a bridge:
+
+```json
+{
+  "mcpServers": {
+    "ptygate": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "mcp-remote",
+        "https://<your-host>/mcp",
+        "--header",
+        "Authorization: Bearer <TERMINAL_TOKEN>"
+      ]
+    }
+  }
+}
+```
