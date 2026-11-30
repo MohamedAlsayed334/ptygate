@@ -3,9 +3,10 @@ import { isIpAllowed } from "./ip_policy.js";
 import { createTerminalModule } from "./terminal/module.js";
 import { createCliproxyApiModule } from "./cliproxyapi/module.js";
 import { createNinerouterModule } from "./ninerouter/module.js";
+import { createMcpModule } from "./mcp/module.js";
 
 /** Build the host app and register explicitly-owned application modules. */
-export async function createModuleHost(config, services, rootDir, modules = [createTerminalModule(), createCliproxyApiModule(), createNinerouterModule()]) {
+export async function createModuleHost(config, services, rootDir, modules = [createTerminalModule(), createMcpModule(), createCliproxyApiModule(), createNinerouterModule()]) {
   const app = express();
   const reservedPrefixes = new Map([["/healthz", "host"]]);
   app.disable("x-powered-by");
@@ -47,8 +48,7 @@ export async function createModuleHost(config, services, rootDir, modules = [cre
         allowedIps: [...config.allowedIps],
         sessionTtlMs: config.sessionTtlMs,
         secureCookie: config.secureCookie,
-        homeDir: config.homeDir,
-        homeDir: config.homeDir,
+        shell: config.shell,
         homeDir: config.homeDir,
       }),
       services: Object.freeze({ ...moduleServices }),
