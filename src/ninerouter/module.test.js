@@ -388,7 +388,10 @@ module.exports = {
     const denied = new PassThrough();
     assert.equal(
       upgradeHandler(
-        { url: `${PREFIX}/ws?model=x`, headers: { host: "public.example", cookie: "wt_session=secret" } },
+        {
+          url: `${PREFIX}/ws?model=x`,
+          headers: { host: "public.example", cookie: "wt_session=secret", "x-9r-cli-token": "spoofed" },
+        },
         denied,
         Buffer.alloc(0),
       ),
@@ -397,6 +400,7 @@ module.exports = {
     await new Promise((resolve) => setTimeout(resolve, 100));
     assert.equal(seenUpgrade.url, "/ws?model=x");
     assert.equal(seenUpgrade.headers.cookie, undefined);
+    assert.equal(seenUpgrade.headers["x-9r-cli-token"], undefined);
     assert.equal(upgradeHandler({ url: "/ws", headers: { host: "public.example" } }, denied, Buffer.alloc(0)), false);
   } finally {
     await cleanup?.();
