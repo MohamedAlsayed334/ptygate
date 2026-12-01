@@ -1,6 +1,41 @@
 import path from "node:path";
-import fs from "node:fs/promises";
-import { parseCookies, formatSessionCookie } from "../auth.js";
+import express from "express";
+import helmet from "helmet";
+import { parseCookies, formatSessionCookie, formatClearSessionCookie } from "../auth.js";
+import { getClientIp } from "../ip_policy.js";
+import { createMetricsCollector } from "../metrics.js";
+
+const TERMINAL_CSP = helmet.contentSecurityPolicy({
+  useDefaults: false,
+  directives: {
+    "default-src": ["'self'"],
+    "script-src": ["'self'"],
+    "style-src": ["'self'", "'unsafe-inline'"],
+    "img-src": ["'self'", "data:"],
+    "connect-src": ["'self'", "ws:", "wss:"],
+    "font-src": ["'self'", "data:"],
+    "object-src": ["'none'"],
+    "base-uri": ["'self'"],
+    "form-action": ["'self'"],
+    "frame-ancestors": ["'self'"],
+  },
+});
+
+/** Allow only safe same-origin relative redirect paths (blocks `//evil.com` and `/\evil.com`). */
+export function safeReturnTo(raw) {
+  if (typeof raw !== "string") return "/";
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("/") || trimmed.startsWith("//") || trimmed.startsWith("/\\")) {
+    return "/";
+  }
+  try {
+    const parsed = new URL(trimmed, "http://localhost");
+    if (parsed.origin !== "http://localhost") return "/";
+    return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  } catch {
+    return "/";
+  }
+}
 
 export function createTerminalModule() {
   return {
@@ -8,71 +43,34 @@ export function createTerminalModule() {
     prefix: "/",
     setup({ http, websocket, config, services, rootDir }) {
       const { authManager, ptyManager } = services;
-      let previousCpu = null;
-      const readMetric = async (file) => {
-        try {
-          return (await fs.readFile(file, "utf8")).trim();
-        } catch {
-          return null;
-        }
-      };
-      const cgroupCpuPath = "/sys/fs/cgroup/cpu.stat";
-      const getMetrics = async () => {
-        const [memoryCurrent, memoryMax, cpuStat, cpuMax, disk] = await Promise.all([
-          readMetric("/sys/fs/cgroup/memory.current"),
-          readMetric("/sys/fs/cgroup/memory.max"),
-          readMetric(cgroupCpuPath),
-          readMetric("/sys/fs/cgroup/cpu.max"),
-          fs.statfs(config.homeDir).catch(() => null),
-        ]);
-        const memoryTotal = memoryMax && memoryMax !== "max" ? Number(memoryMax) : null;
-        const memoryUsed = memoryCurrent !== null ? Number(memoryCurrent) : null;
-        let cpuPercent = 0;
-        const usageLine = cpuStat?.split("\n").find((line) => line.startsWith("usage_usec "));
-        const usage = usageLine ? Number(usageLine.split(/\s+/)[1]) : null;
-        const now = performance.now();
-        if (usage !== null && Number.isFinite(usage)) {
-          if (previousCpu && usage >= previousCpu.usage) {
-            const elapsedUsec = (now - previousCpu.time) * 1000;
-            let cores = 1;
-            const [quota, period] = cpuMax?.split(/\s+/).map(Number) ?? [];
-            if (quota > 0 && period > 0) cores = quota / period;
-            cpuPercent = Math.min(100, ((usage - previousCpu.usage) / elapsedUsec / cores) * 100);
-          }
-          previousCpu = { usage, time: now };
-        }
-        const diskTotal = disk ? Number(disk.blocks) * Number(disk.bsize) : null;
-        const diskFree = disk ? Number(disk.bavail) * Number(disk.bsize) : null;
-        return {
-          cpuPercent: usage === null ? null : cpuPercent,
-          memory: memoryUsed === null || memoryTotal === null ? null : { used: memoryUsed, total: memoryTotal },
-          filesystem: diskTotal === null ? null : { used: diskTotal - diskFree, total: diskTotal },
-        };
-      };
-      http.route("GET", "/login", (req, res) => {
+      const metrics = createMetricsCollector(config.homeDir);
+      const loginFormParser = express.urlencoded({ extended: false, limit: "8kb" });
+
+      http.route("GET", "/login", TERMINAL_CSP, (req, res) => {
         res.setHeader("Cache-Control", "no-store");
-        if (authManager.getSession(parseCookies(req).wt_session))
-          return res.redirect(302, "/");
+        if (authManager.getSession(parseCookies(req).wt_session)) {
+          return res.redirect(302, safeReturnTo(req.query?.returnTo));
+        }
         res.sendFile(path.join(rootDir, "public", "login.html"));
       });
-      http.route("POST", "/login", (req, res) => {
-        const ip = services.normalizeIp(req.socket.remoteAddress) || "unknown";
-        if (authManager.isLockedOut(ip))
-          return res
-            .status(429)
-            .type("text/plain")
-            .send("Too many attempts. Try again later.");
-        const tokenInput = req.body?.token;
-        if (
-          typeof tokenInput !== "string" ||
-          !authManager.verifyToken(tokenInput)
-        ) {
-          authManager.recordFail(ip);
-          return res
-            .status(401)
-            .type("text/plain")
-            .send("Unauthorized: Invalid token.\n");
+
+      http.route("POST", "/login", loginFormParser, (req, res) => {
+        const ip = getClientIp(req, config) || "unknown";
+        const wantsJson = req.headers.accept?.includes("application/json");
+        const target = safeReturnTo(req.body?.returnTo ?? req.query?.returnTo);
+
+        if (authManager.isLockedOut(ip)) {
+          if (wantsJson) return res.status(429).json({ error: "Too many attempts. Try again later." });
+          return res.status(429).type("text/plain").send("Too many attempts. Try again later.");
         }
+
+        const tokenInput = req.body?.token;
+        if (typeof tokenInput !== "string" || !authManager.verifyToken(tokenInput)) {
+          authManager.recordFail(ip);
+          if (wantsJson) return res.status(401).json({ error: "Invalid token." });
+          return res.status(401).type("text/plain").send("Unauthorized: Invalid token.\n");
+        }
+
         authManager.recordSuccess(ip);
         res.setHeader(
           "Set-Cookie",
@@ -82,45 +80,47 @@ export function createTerminalModule() {
             config.secureCookie,
           ),
         );
-        res.redirect(303, "/");
+        if (wantsJson) return res.json({ ok: true, redirectTo: target });
+        return res.redirect(303, target);
       });
-      const logout = (req, res) => {
+
+      http.route("POST", "/logout", (req, res) => {
         const sid = parseCookies(req).wt_session;
         if (sid) {
           authManager.deleteSession(sid);
           ptyManager.destroySessionPty(sid);
         }
-        res.setHeader(
-          "Set-Cookie",
-          `wt_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${config.secureCookie ? "; Secure" : ""}`,
-        );
+        res.setHeader("Set-Cookie", formatClearSessionCookie(config.secureCookie));
         res.redirect(303, "/login");
-      };
-      http.route("GET", "/logout", logout);
-      http.route("POST", "/logout", logout);
-      for (const [route, file] of Object.entries({
+      });
+
+      const staticAssets = {
         "/assets/xterm.css": "node_modules/@xterm/xterm/css/xterm.css",
         "/assets/xterm.js": "node_modules/@xterm/xterm/lib/xterm.js",
-        "/assets/addon-fit.js":
-          "node_modules/@xterm/addon-fit/lib/addon-fit.js",
-      })) {
-        http.route("GET", route, (_req, res) =>
-          res.sendFile(path.join(rootDir, file)),
-        );
+        "/assets/addon-fit.js": "node_modules/@xterm/addon-fit/lib/addon-fit.js",
+        "/assets/terminal.js": "public/terminal.js",
+        "/assets/login.js": "public/login.js",
+      };
+      for (const [route, file] of Object.entries(staticAssets)) {
+        http.route("GET", route, (_req, res) => res.sendFile(path.join(rootDir, file)));
       }
-      http.route("GET", "/", (req, res) => {
-        if (!authManager.getSession(parseCookies(req).wt_session))
+
+      http.route("GET", "/", TERMINAL_CSP, (req, res) => {
+        if (!authManager.getSession(parseCookies(req).wt_session)) {
           return res.redirect(302, "/login");
+        }
         res.setHeader("Cache-Control", "no-store");
         res.sendFile(path.join(rootDir, "public", "index.html"));
       });
+
       http.route("GET", "/api/terminal/metrics", async (req, res) => {
         if (!authManager.getSession(parseCookies(req).wt_session)) {
           return res.status(401).json({ error: "unauthorized" });
         }
         res.setHeader("Cache-Control", "no-store");
-        res.json(await getMetrics());
+        res.json(await metrics.getMetrics());
       });
+
       websocket.route("/ws", services.terminalWebSocket);
     },
   };
