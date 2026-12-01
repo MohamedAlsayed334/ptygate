@@ -4,7 +4,10 @@ import { createServer, request } from "node:http";
 import { once } from "node:events";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { createDeepSeekHarnessModule, waitPortReady, waitReady } from "./module.js";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { createDeepSeekHarnessModule, preparePackage, waitPortReady, waitReady } from "./module.js";
 
 test("Harness trusts only configured browser authorities and remains loopback-bound", async () => {
   let prepared;
@@ -201,4 +204,116 @@ test("proxy strips prefix, rewrites redirects/cookies, and gates HTTP and WebSoc
     assert.match(denied.read().toString(), /401 Unauthorized/);
     await cleanup();
   } finally { await new Promise((resolve) => upstream.close(resolve)); }
+});
+
+test("preparePackage resolves npm latest by default, upgrades on new releases, and honors SKIP_UPDATE", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "dsh-install-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const installDir = path.join(root, "install");
+  const entryPath = path.join(installDir, "node_modules", "@deepseek-ai", "dsh", "lib", "bin.js");
+  const pkgPath = path.join(installDir, "node_modules", "@deepseek-ai", "dsh", "package.json");
+
+  let latestVersion = "0.2.2-rc.5";
+  let npmRuns = 0;
+  let registryChecks = 0;
+  const fetchImpl = async (url) => {
+    registryChecks += 1;
+    assert.match(url, /registry\.npmjs\.org\/@deepseek-ai\/dsh\/latest$/);
+    return { ok: true, json: async () => ({ version: latestVersion }) };
+  };
+  const spawnProcess = (_cmd, args) => {
+    npmRuns += 1;
+    const child = new EventEmitter();
+    setImmediate(async () => {
+      await fs.mkdir(path.dirname(entryPath), { recursive: true });
+      await fs.writeFile(entryPath, "// dsh\n");
+      const ver = args.find((a) => a.startsWith("@deepseek-ai/dsh@"))?.split("@").pop() || latestVersion;
+      await fs.writeFile(pkgPath, JSON.stringify({ name: "@deepseek-ai/dsh", version: ver }));
+      child.emit("exit", 0);
+    });
+    return child;
+  };
+
+  const first = await preparePackage(installDir, { env: {}, fetchImpl, spawnProcess, log() {} });
+  assert.equal(first.version, "0.2.2-rc.5");
+  assert.equal(npmRuns, 1);
+
+  const reused = await preparePackage(installDir, { env: {}, fetchImpl, spawnProcess, log() {} });
+  assert.equal(reused.version, "0.2.2-rc.5");
+  assert.equal(npmRuns, 1);
+
+  const checksBeforeSkip = registryChecks;
+  const skipped = await preparePackage(installDir, { env: { DEEPSEEK_HARNESS_SKIP_UPDATE: "1" }, fetchImpl, spawnProcess, log() {} });
+  assert.equal(skipped.version, "0.2.2-rc.5");
+  assert.equal(registryChecks, checksBeforeSkip);
+
+  latestVersion = "0.3.0";
+  const upgraded = await preparePackage(installDir, { env: {}, fetchImpl, spawnProcess, log() {} });
+  assert.equal(upgraded.version, "0.3.0");
+  assert.equal(npmRuns, 2);
+});
+
+test("HTTPS reverse proxy omits internal port in --public-url and startup failure returns 503", async (t) => {
+  const homeDir = await fs.mkdtemp(path.join(os.tmpdir(), "dsh-https-"));
+  t.after(() => fs.rm(homeDir, { recursive: true, force: true }));
+  const child = new EventEmitter();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.exitCode = null;
+  child.signalCode = null;
+  let spawnArgs;
+  const upstream = createServer((_req, res) => res.writeHead(204).end());
+  let upstreamListening;
+  const cleanup = await createDeepSeekHarnessModule({
+    env: { DEEPSEEK_HARNESS_TRUSTED_HOSTS: "ai.example.com" },
+    prepare: async (dir) => ({ cwd: dir, entry: "/fake/dsh.js", version: "0.2.2-rc.5" }),
+    spawnProcess: (_cmd, args) => {
+      spawnArgs = args;
+      const port = Number(args[args.indexOf("--port") + 1]);
+      upstreamListening = new Promise((resolve) => upstream.listen(port, "127.0.0.1", resolve));
+      upstreamListening.then(() => {
+        child.stdout.write(`dsh web: http://127.0.0.1:${port}/?token=test-secret\n`);
+        child.kill = (signal) => { child.exitCode = 0; child.signalCode = signal; upstream.close(() => child.emit("exit", null, signal)); };
+      });
+      return child;
+    },
+    log() {},
+  }).setup({
+    config: { homeDir, port: 3000, secureCookie: true },
+    services: { authManager: { getSession: () => null }, parseCookies: () => ({}) },
+    http: { route() {} },
+    websocket: { onUpgrade() {} },
+    health: { register() {} },
+  });
+  await upstreamListening;
+  assert.equal(spawnArgs[spawnArgs.indexOf("--public-url") + 1], "https://ai.example.com/ai/");
+  await cleanup();
+
+  const failRoutes = new Map();
+  let healthHandler;
+  const failCleanup = await createDeepSeekHarnessModule({
+    prepare: async () => { throw new Error("npm offline"); },
+    log() {},
+  }).setup({
+    config: { homeDir, port: 3000, secureCookie: false },
+    services: { authManager: { getSession: () => ({}) }, parseCookies: () => ({ wt_session: "ok" }) },
+    http: { route: (method, route, handler) => failRoutes.set(`${method} ${route}`, handler) },
+    websocket: { onUpgrade() {} },
+    health: { register: (handler) => { healthHandler = handler; } },
+  });
+  assert.equal((await healthHandler()).healthy, false);
+  const proxy = failRoutes.get("GET /ai/*path");
+  const server = createServer((req, res) => proxy(req, res));
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const status = await new Promise((resolve, reject) => {
+    const client = request({ host: "127.0.0.1", port: server.address().port, path: "/ai/", headers: { cookie: "wt_session=ok" } }, (response) => {
+      response.resume();
+      response.on("end", () => { resolve(response.statusCode); server.close(); });
+    });
+    client.on("error", reject);
+    client.end();
+  });
+  assert.equal(status, 503);
+  await failCleanup();
 });

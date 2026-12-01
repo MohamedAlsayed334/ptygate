@@ -1,222 +1,91 @@
 # ptygate
 
-A browser-based terminal for the account running this Node.js process. It uses
-`node-pty` to start that account's shell and WebSockets to connect it to the
-terminal page. It is **not SSH** and does not provide root access or bypass the
-hosting provider's container restrictions.
+A lightweight, token-protected **web terminal**, **MCP server**, and **DeepSeek Harness host** built with Node.js, Express, `ws`, `node-pty`, and `xterm.js`.
 
-## Run
+Deploy it anywhere Node.js runs (local machine, VPS, Docker, PaaS, or managed hosting panel), behind any reverse proxy (Nginx, Caddy, Cloudflare, etc.), exposing all services on a **single port**.
 
-Install dependencies, set a private token of at least 16 characters in your
-hosting panel, and start the app:
+## What This Branch Includes
+
+- **Web Terminal (`/`)** — Browser shell via `xterm.js` + WebSockets with session resume, multi-tab protection, clipboard helpers, and live resource metrics.
+- **MCP Server (`/mcp`)** — Streamable HTTP [Model Context Protocol](https://modelcontextprotocol.io/) endpoint so AI agents can run commands and manage PTY sessions using `TERMINAL_TOKEN`.
+- **DeepSeek Harness (`/ai/`)** — Automatically installs/updates the latest `@deepseek-ai/dsh` release from npm under `$HOME/.ptygate/deepseek-harness/`, runs it on loopback, and gates all HTTP & WebSocket access behind `ptygate`'s `/login`. *(Requires Node.js `>= 24.9.0`; if unavailable, `/ai/` degrades to `503` while the terminal and `/mcp` stay up.)*
+
+---
+
+## Quick Start
 
 ```sh
+git clone <your-repo-url>
+cd ptygate
 npm install
+cp .env.example .env
+```
+
+Edit `.env` and set `PORT`, a strong `TERMINAL_TOKEN`, and `DEEPSEEK_HARNESS_TRUSTED_HOSTS`:
+
+```dotenv
+PORT=3000
+TERMINAL_TOKEN=replace-this-with-a-strong-random-secret
+DEEPSEEK_HARNESS_TRUSTED_HOSTS=ai.example.com
+```
+
+Start the server:
+
+```sh
 npm start
 ```
 
-`npm start` listens on `0.0.0.0` so a hosting platform's proxy can reach it. It
-uses the panel's `PORT` or `SERVER_PORT` value. If neither is provided, copy
-`.env.example` to `.env` and set `PORT` to the port allocated by your panel. The
-server exits with a clear error if no port is configured; it does not silently
-pick a different port. If no token is set, one is generated and printed at
-startup.
+Open `https://ai.example.com/ai/` (or `http://localhost:3000/ai/`), sign in with `TERMINAL_TOKEN`, and you are automatically redirected into DeepSeek Harness.
 
-Open the server address and allocated port shown by the hosting panel, then
-enter the token. `/healthz` returns `ok` for a basic availability check. The
-host must support WebSocket connections and route the configured port.
+---
 
-The terminal includes Copy and Paste controls, plus a live resource panel for
-container CPU/memory and the filesystem used by the app. Container metrics may
-be unavailable if the host does not expose cgroup statistics; filesystem
-capacity is not a per-container storage quota. Clipboard access is controlled
-by the browser: HTTPS and permission are generally required for toolbar paste.
+## Configuration Summary
 
-## npm scripts
+### Mandatory
 
-- `npm start` — start the web terminal (normal hosting command).
-- `npm run dev` — start with automatic restarts while editing locally.
-- `npm test` — run the unit tests (`node --test`).
+| Variable | Description |
+|---|---|
+| `PORT` (`SERVER_PORT`, `PTYGATE_PORT`, `--port`) | **Required.** Listening port (`1–65535`). Server exits if unset. |
 
-The app uses `express`, `ws`, `node-pty`, `@xterm/xterm`, and
-`@xterm/addon-fit`. `node-pty` is native software, so install dependencies on
-the target platform when possible.
+### Terminal, MCP & `/ai/` Access
 
-## Settings
-
-Set `TERMINAL_TOKEN` in your hosting panel. The port is normally provided by
-the panel; use `.env` only if your panel does not pass `PORT` or `SERVER_PORT`.
-
-| Setting | Default | Purpose |
+| Variable | Default | Description |
 |---|---|---|
-| `PORT` / `SERVER_PORT` | Required | Listening port; automatically supplied by most hosting panels. |
-| `HOST` | `0.0.0.0` | Interface to listen on; this is required for typical hosting proxies. |
-| `TERMINAL_TOKEN` | Generated at startup | Login secret; at least 16 characters. |
-| `SHELL_BIN` | `SHELL` or `/bin/bash` | Shell executable to launch. |
-| `ALLOW_PRIVATE_ONLY` | `0` | Set to `1` to restrict clients to private IP ranges. |
-| `COOKIE_SECURE` | Unset | Set to `1` when HTTPS is provided by the host/proxy. |
+| `TERMINAL_TOKEN` | Random per run | Login password for `/`, `/ai/`, and `/mcp` Bearer token (`>=16` chars if set). |
+| `DEEPSEEK_HARNESS_TRUSTED_HOSTS` | `127.0.0.1` only | Comma-separated public hostnames allowed by Harness (`example.com` or `host:port`). |
 
-Anyone who can reach the login page can attempt to authenticate. Keep the token
-secret and use HTTPS when your hosting platform provides it. Shell commands run
-with the same permissions as the Node process; this app does not grant `sudo`
-or root privileges.
+### Optional Server & Harness Settings
 
-## DeepSeek Harness
+| Variable | Default | Description |
+|---|---|---|
+| `HOST` / `PTYGATE_HOST` | `0.0.0.0` | Interface to bind (`127.0.0.1` for local reverse proxy). |
+| `COOKIE_SECURE` | `0` | Set to `1` behind HTTPS (sets `Secure` cookies and enables HSTS). |
+| `TRUST_PROXY` | `0` | Set behind a reverse proxy (`1`, `loopback`, or IP/CIDR) for real client IP detection. |
+| `ALLOW_PRIVATE_ONLY` | `0` | Set to `1` to restrict **all** routes (including `/ai/*` and `/mcp`) to private IPs / `ALLOWED_IPS`. |
+| `ALLOWED_IPS` | Empty | Comma-separated IPv4/IPv6 addresses or CIDRs when `ALLOW_PRIVATE_ONLY=1`. |
+| `DEEPSEEK_HARNESS_VERSION` | `latest` | Always resolves npm `latest` on startup; set a version (e.g. `0.2.2-rc.5`) to pin. |
+| `DEEPSEEK_HARNESS_SKIP_UPDATE` | `0` | Set to `1` to skip npm update checks and reuse the installed package. |
+| `DEEPSEEK_HARNESS_PUBLIC_URL` | Derived | Explicit public origin (e.g. `https://ai.example.com`) advertised to Harness. |
+| `DEEPSEEK_HARNESS_PORT` | Free port | Fixed loopback port for the Harness child process. |
+| `DEEPSEEK_API_KEY` | Unset | Optional DeepSeek API key passed to Harness (or configure inside `/ai/` Settings). |
 
-On the `feature/deepseek-harness` branch, DeepSeek Harness starts automatically
-with ptygate. On first startup it installs the published `@deepseek-ai/dsh`
-npm release into `$HOME/.ptygate/deepseek-harness`; later starts reuse that
-install. It does not clone or build the source monorepo. This requires outbound
-npm access, Node.js >=24.9 and enough disk and runtime memory. The package is
-launched directly with the current Node executable.
-The first startup can take several minutes. The Harness service is a separate
-loopback-only process; ptygate proxies it at `/ai/` on the panel's existing
-public port and stops it when ptygate shuts down.
-Harness validates the browser-facing hostname. Set
-`DEEPSEEK_HARNESS_TRUSTED_HOSTS` in the hosting panel to the assigned public
-hostname (comma-separated for multiple hostnames); ptygate does not assume a
-fixed deployment domain. The first configured hostname is advertised to
-Harness as the public `/ai/` URL; set `COOKIE_SECURE=1` when the browser-facing
-site uses HTTPS. The Harness listener remains bound to loopback.
+See [`.env.example`](.env.example) for full descriptions.
 
-The entire `/ai/` route, including assets, APIs and WebSockets, requires a valid
-ptygate login session. Visitors are sent to `/login` first. Harness is also
-experimental and can execute model-generated commands/plugins and access files,
-credentials and the network available to its process. The ptygate login gate
-does not sandbox those capabilities. Use a private deployment and avoid placing
-untrusted workloads or sensitive credentials in the same container.
+---
 
-## MCP Server (`/mcp`)
+## Endpoints
 
-`ptygate` exposes a Streamable HTTP [Model Context Protocol (MCP)](https://modelcontextprotocol.io/)
-server at `/mcp` on the same port and token as the web terminal (`TERMINAL_TOKEN`).
-Any AI agent that supports remote HTTP MCP servers can run commands and manage
-PTY sessions in the container without SSH.
+| Path | Auth | Purpose |
+|---|---|---|
+| `GET /`, `/login`, `POST /logout`, `WS /ws` | `TERMINAL_TOKEN` session | Web terminal |
+| `POST /mcp`, `GET /mcp/healthz` | `Bearer <TERMINAL_TOKEN>` | MCP server |
+| `/ai/*`, `WS /ai/api/remote.mux` | `TERMINAL_TOKEN` session + Harness session | DeepSeek Harness UI & WebSockets |
+| `GET /deepseek-harness/healthz`, `GET /healthz` | None | Health checks |
 
-- **Endpoint:** `https://<your-host>/mcp` (or `http://<host>:<port>/mcp` if not behind HTTPS)
-- **Health check:** `GET /mcp/healthz`
-- **Auth header:** `Authorization: Bearer <TERMINAL_TOKEN>`
-- **Tools:** `exec`, `pty_open`, `pty_write`, `pty_read`, `pty_resize`, `pty_close`, `pty_list`, `container_info`
+---
 
-### 1. Quick verification with `curl`
+## Documentation
 
-After deploying and starting `ptygate`, verify `/mcp/healthz` and `tools/list`:
-
-```sh
-curl -s https://<your-host>/mcp/healthz
-
-curl -s -X POST https://<your-host>/mcp \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer <TERMINAL_TOKEN>" \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
-```
-
-Test running a real command through `exec`:
-
-```sh
-curl -s -X POST https://<your-host>/mcp \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer <TERMINAL_TOKEN>" \
-  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"exec","arguments":{"command":"uname -a && pwd"}}}'
-```
-
-### 2. Configure in AI agents
-
-#### Antigravity
-
-In Antigravity's MCP config (`~/.gemini/antigravity/mcp_config.json`, or via
-**MCP Servers → Manage MCP Servers → View raw config**):
-
-```json
-{
-  "mcpServers": {
-    "ptygate": {
-      "serverUrl": "https://<your-host>/mcp",
-      "headers": {
-        "Authorization": "Bearer <TERMINAL_TOKEN>"
-      }
-    }
-  }
-}
-```
-
-#### Claude Code
-
-Run in your terminal:
-
-```sh
-claude mcp add --transport http ptygate https://<your-host>/mcp \
-  --header "Authorization: Bearer <TERMINAL_TOKEN>"
-```
-
-Or add `.mcp.json` in a project:
-
-```json
-{
-  "mcpServers": {
-    "ptygate": {
-      "type": "http",
-      "url": "https://<your-host>/mcp",
-      "headers": {
-        "Authorization": "Bearer <TERMINAL_TOKEN>"
-      }
-    }
-  }
-}
-```
-
-#### Cursor
-
-Add to `~/.cursor/mcp.json` (or `.cursor/mcp.json` in a project):
-
-```json
-{
-  "mcpServers": {
-    "ptygate": {
-      "url": "https://<your-host>/mcp",
-      "headers": {
-        "Authorization": "Bearer <TERMINAL_TOKEN>"
-      }
-    }
-  }
-}
-```
-
-#### OpenCode
-
-Add to `opencode.json`:
-
-```json
-{
-  "mcp": {
-    "ptygate": {
-      "type": "remote",
-      "url": "https://<your-host>/mcp",
-      "headers": {
-        "Authorization": "Bearer <TERMINAL_TOKEN>"
-      }
-    }
-  }
-}
-```
-
-#### Clients that only support local `stdio` MCP
-
-Use `mcp-remote` as a bridge:
-
-```json
-{
-  "mcpServers": {
-    "ptygate": {
-      "command": "npx",
-      "args": [
-        "-y",
-        "mcp-remote",
-        "https://<your-host>/mcp",
-        "--header",
-        "Authorization: Bearer <TERMINAL_TOKEN>"
-      ]
-    }
-  }
-}
-```
+- [**Web Terminal & Reverse Proxy Guide (`docs/terminal.md`)**](docs/terminal.md)
+- [**MCP Server User & Client Setup Guide (`docs/mcp.md`)**](docs/mcp.md)
+- [**DeepSeek Harness Guide (`docs/deepseek-harness.md`)**](docs/deepseek-harness.md)
