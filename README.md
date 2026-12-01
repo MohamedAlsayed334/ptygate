@@ -1,197 +1,121 @@
 # ptygate
 
-A browser-based terminal for the account running this Node.js process. It uses
-`node-pty` to start that account's shell and WebSockets to connect it to the
-terminal page. It is **not SSH** and does not provide root access or bypass the
-hosting provider's container restrictions.
+A lightweight, token-protected **web terminal**, **MCP server**, and **modular app host** built with Node.js, Express, `ws`, `node-pty`, and `xterm.js`.
 
-## Run
+Deploy it anywhere Node.js runs — your local machine, a Linux/macOS VPS, Docker, a PaaS, or a managed hosting panel — and optionally put it behind any reverse proxy (Nginx, Caddy, Cloudflare, etc.).
 
-Install dependencies, set a private token of at least 16 characters in your
-hosting panel, and start the app:
+## Features
+
+- **Web Terminal (`/`)** — Browser shell via `xterm.js` + WebSockets with session resume, multi-tab protection, copy/paste controls, and live CPU/memory/disk metrics.
+- **MCP Server (`/mcp`)** — Streamable HTTP [Model Context Protocol](https://modelcontextprotocol.io/) endpoint allowing AI agents (Antigravity, Claude Code, Cursor, VS Code, Windsurf, OpenCode, etc.) to run shell commands and manage PTY sessions using `TERMINAL_TOKEN`.
+- **Hardened Express Host** — `helmet` security headers, strict Content Security Policy on terminal UI pages, brute-force IP lockout, optional CIDR allowlisting (`IPv4` and `IPv6`), and configurable `TRUST_PROXY` support.
+- **Modular Architecture** — Cleanly hosts additional mounted applications under dedicated URL prefixes on the same HTTP/WebSocket port.
+
+---
+
+## Quick Start
+
+### Prerequisites
+
+- **Node.js `>= 20`**
+- Build tools for native `node-pty` compilation (`python3`, `make`, `gcc`/`g++` on Linux, or Xcode Command Line Tools on macOS)
+
+### Install & Run
 
 ```sh
+git clone <your-repo-url>
+cd ptygate
 npm install
+cp .env.example .env
+```
+
+Edit `.env` and set at least `PORT` and `TERMINAL_TOKEN`:
+
+```dotenv
+PORT=3000
+TERMINAL_TOKEN=replace-this-with-a-strong-random-secret
+```
+
+Start the server:
+
+```sh
 npm start
 ```
 
-`npm start` listens on `0.0.0.0` so a hosting platform's proxy can reach it. It
-uses the panel's `PORT` or `SERVER_PORT` value. If neither is provided, copy
-`.env.example` to `.env` and set `PORT` to the port allocated by your panel. The
-server exits with a clear error if no port is configured; it does not silently
-pick a different port. If no token is set, one is generated and printed at
-startup.
+Open `http://localhost:3000` (or your server URL), sign in with `TERMINAL_TOKEN`, and you're in.
 
-Open the server address and allocated port shown by the hosting panel, then
-enter the token. `/healthz` returns `ok` for a basic availability check. The
-host must support WebSocket connections and route the configured port.
+> `ptygate` gives shell access as the OS user running the Node.js process. It does not require root and does not bypass OS permissions.
 
-The terminal includes Copy and Paste controls, plus a live resource panel for
-container CPU/memory and the filesystem used by the app. Container metrics may
-be unavailable if the host does not expose cgroup statistics; filesystem
-capacity is not a per-container storage quota. Clipboard access is controlled
-by the browser: HTTPS and permission are generally required for toolbar paste.
+---
 
-## npm scripts
+## Configuration
 
-- `npm start` — start the web terminal (normal hosting command).
-- `npm run dev` — start with automatic restarts while editing locally.
-- `npm test` — run the unit tests (`node --test`).
+Settings can be passed as CLI flags, environment variables, or in `.env` (process environment variables and CLI flags override `.env`).
 
-The app uses `express`, `ws`, `node-pty`, `@xterm/xterm`, and
-`@xterm/addon-fit`. `node-pty` is native software, so install dependencies on
-the target platform when possible.
+### Mandatory
 
-## Settings
+| Variable | Description |
+|---|---|
+| `PORT` (or `SERVER_PORT`, `PTYGATE_PORT`, `--port`) | **Required.** Listening port (`1–65535`). The server **exits immediately with an error** if none of these is set. |
 
-Set `TERMINAL_TOKEN` in your hosting panel. The port is normally provided by
-the panel; use `.env` only if your panel does not pass `PORT` or `SERVER_PORT`.
+### Authentication
 
-| Setting | Default | Purpose |
+| Variable | Default | Description |
 |---|---|---|
-| `PORT` / `SERVER_PORT` | Required | Listening port; automatically supplied by most hosting panels. |
-| `HOST` | `0.0.0.0` | Interface to listen on; this is required for typical hosting proxies. |
-| `TERMINAL_TOKEN` | Generated at startup | Login secret; at least 16 characters. |
-| `SHELL_BIN` | `SHELL` or `/bin/bash` | Shell executable to launch. |
-| `ALLOW_PRIVATE_ONLY` | `0` | Set to `1` to restrict clients to private IP ranges. |
-| `COOKIE_SECURE` | Unset | Set to `1` when HTTPS is provided by the host/proxy. |
+| `TERMINAL_TOKEN` (or `--token`) | Random per run | Login secret for `/` and Bearer token for `/mcp`. Must be **at least 16 characters** if set (server exits if shorter). If unset, a random token is generated on every start and printed in the logs. |
 
-Anyone who can reach the login page can attempt to authenticate. Keep the token
-secret and use HTTPS when your hosting platform provides it. Shell commands run
-with the same permissions as the Node process; this app does not grant `sudo`
-or root privileges.
+### Optional
 
-## MCP Server (`/mcp`)
+| Variable | Default | Description |
+|---|---|---|
+| `HOST` / `PTYGATE_HOST` | `0.0.0.0` | Interface to bind (`127.0.0.1` for proxy-only access, `0.0.0.0` for public/Docker). |
+| `COOKIE_SECURE` | `0` | Set to `1` when served over HTTPS (marks cookies `Secure` and enables HSTS). |
+| `TRUST_PROXY` | `0` | Set when behind a reverse proxy (`1`, `loopback`, or proxy IP/CIDR) so lockouts and allowlists see real client IPs. |
+| `ALLOW_PRIVATE_ONLY` | `0` | Set to `1` to restrict **all** routes to private IPs or `ALLOWED_IPS`. |
+| `ALLOWED_IPS` | Empty | Comma-separated IPv4/IPv6 addresses or CIDRs when `ALLOW_PRIVATE_ONLY=1`. |
+| `SHELL_BIN` | `$SHELL` or `/bin/bash` | Shell executable for terminal and MCP sessions. |
+| `RESUME_GRACE_MS` | `300000` | Milliseconds a disconnected browser PTY stays alive before cleanup. |
 
-`ptygate` exposes a Streamable HTTP [Model Context Protocol (MCP)](https://modelcontextprotocol.io/)
-server at `/mcp` on the same port and token as the web terminal (`TERMINAL_TOKEN`).
-Any AI agent that supports remote HTTP MCP servers can run commands and manage
-PTY sessions in the container without SSH.
+See [`.env.example`](.env.example) for a complete, ready-to-copy template.
 
-- **Endpoint:** `https://<your-host>/mcp` (or `http://<host>:<port>/mcp` if not behind HTTPS)
-- **Health check:** `GET /mcp/healthz`
-- **Auth header:** `Authorization: Bearer <TERMINAL_TOKEN>`
-- **Tools:** `exec`, `pty_open`, `pty_write`, `pty_read`, `pty_resize`, `pty_close`, `pty_list`, `container_info`
+---
 
-### 1. Quick verification with `curl`
+## Reverse Proxy & HTTPS
 
-After deploying and starting `ptygate`, verify `/mcp/healthz` and `tools/list`:
+When exposing `ptygate` behind Nginx, Caddy, Traefik, or Cloudflare:
 
-```sh
-curl -s https://<your-host>/mcp/healthz
+1. Forward both HTTP requests and WebSocket upgrade headers (`Upgrade`, `Connection`).
+2. Set `COOKIE_SECURE=1` in `ptygate` if external users connect over `https://`.
+3. Set `TRUST_PROXY=1` (or `TRUST_PROXY=loopback` if the proxy runs on the same host) so failed login lockouts apply per client IP instead of locking out the proxy.
 
-curl -s -X POST https://<your-host>/mcp \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer <TERMINAL_TOKEN>" \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
-```
+Ready-to-use Nginx and Caddy configs are included in [`docs/terminal.md`](docs/terminal.md).
 
-Test running a real command through `exec`:
+---
 
-```sh
-curl -s -X POST https://<your-host>/mcp \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer <TERMINAL_TOKEN>" \
-  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"exec","arguments":{"command":"uname -a && pwd"}}}'
-```
+## Endpoints
 
-### 2. Configure in AI agents
+| Path | Auth | Purpose |
+|---|---|---|
+| `GET /` | Session cookie | Web terminal UI |
+| `GET /login`, `POST /login` | None | Token login form |
+| `POST /logout` | Session cookie | Ends session and terminates its browser PTY |
+| `WS /ws` | Session cookie + `ptygate.v1` | Terminal WebSocket stream |
+| `GET /api/terminal/metrics` | Session cookie | Live CPU, memory, and disk usage JSON |
+| `POST /mcp`, `DELETE /mcp` | Bearer `TERMINAL_TOKEN` or session cookie | Streamable HTTP MCP endpoint |
+| `GET /mcp/healthz` | None | MCP module health status |
+| `GET /healthz` | None | Host availability check (`ok`) |
 
-#### Antigravity
+---
 
-In Antigravity's MCP config (`~/.gemini/antigravity/mcp_config.json`, or via
-**MCP Servers → Manage MCP Servers → View raw config**):
+## npm Scripts
 
-```json
-{
-  "mcpServers": {
-    "ptygate": {
-      "serverUrl": "https://<your-host>/mcp",
-      "headers": {
-        "Authorization": "Bearer <TERMINAL_TOKEN>"
-      }
-    }
-  }
-}
-```
+- `npm start` — Run the server (`node server.js`).
+- `npm run dev` — Run with file watching (`node --watch server.js`).
+- `npm test` — Run unit tests (`node --test`).
 
-#### Claude Code
+---
 
-Run in your terminal:
+## Documentation
 
-```sh
-claude mcp add --transport http ptygate https://<your-host>/mcp \
-  --header "Authorization: Bearer <TERMINAL_TOKEN>"
-```
-
-Or add `.mcp.json` in a project:
-
-```json
-{
-  "mcpServers": {
-    "ptygate": {
-      "type": "http",
-      "url": "https://<your-host>/mcp",
-      "headers": {
-        "Authorization": "Bearer <TERMINAL_TOKEN>"
-      }
-    }
-  }
-}
-```
-
-#### Cursor
-
-Add to `~/.cursor/mcp.json` (or `.cursor/mcp.json` in a project):
-
-```json
-{
-  "mcpServers": {
-    "ptygate": {
-      "url": "https://<your-host>/mcp",
-      "headers": {
-        "Authorization": "Bearer <TERMINAL_TOKEN>"
-      }
-    }
-  }
-}
-```
-
-#### OpenCode
-
-Add to `opencode.json`:
-
-```json
-{
-  "mcp": {
-    "ptygate": {
-      "type": "remote",
-      "url": "https://<your-host>/mcp",
-      "headers": {
-        "Authorization": "Bearer <TERMINAL_TOKEN>"
-      }
-    }
-  }
-}
-```
-
-#### Clients that only support local `stdio` MCP
-
-Use `mcp-remote` as a bridge:
-
-```json
-{
-  "mcpServers": {
-    "ptygate": {
-      "command": "npx",
-      "args": [
-        "-y",
-        "mcp-remote",
-        "https://<your-host>/mcp",
-        "--header",
-        "Authorization: Bearer <TERMINAL_TOKEN>"
-      ]
-    }
-  }
-}
-```
+- [**Web Terminal & Deployment Guide (`docs/terminal.md`)**](docs/terminal.md) — Authentication, reverse proxy examples (Nginx/Caddy), IP allowlisting, metrics, and WebSocket protocol.
+- [**MCP Server User & Client Setup Guide (`docs/mcp.md`)**](docs/mcp.md) — How to configure AI clients (Antigravity, Claude Code, Cursor, VS Code, Windsurf, OpenCode, `mcp-remote`) and full MCP tool reference.
