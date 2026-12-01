@@ -1,21 +1,27 @@
 import { spawn } from "node:child_process";
-import net from "node:net";
 import http from "node:http";
-import { once } from "node:events";
 import fs from "node:fs/promises";
 import fsSync from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 
 import { logger } from "../logger.js";
+import {
+  createHttpProxy,
+  createWsUpgradeProxy,
+  forwardChildLogs,
+  freeLoopbackPort,
+  rewriteUpstreamResponseHeaders,
+  stopChildProcess,
+} from "../proxy.js";
+import { prepareChildEnv, prepareInstall, resolveLatestVersion } from "./installer.js";
+
+export { prepareChildEnv, prepareInstall, resolveLatestVersion };
 
 export const PREFIX = "/9router";
-const DEFAULT_VERSION = "latest";
-const LATEST_URL = "https://registry.npmjs.org/9router/latest";
 const STARTUP_TIMEOUT_MS = 90_000;
 const REQUEST_TIMEOUT_MS = 15_000;
 const REWRITE_LIMIT = 8 * 1024 * 1024;
-const WREQ_JS_VERSION = "^3.2.0";
 
 const newSecret = () => crypto.randomBytes(32).toString("hex");
 const newPassword = () => crypto.randomBytes(18).toString("base64url");
@@ -79,170 +85,7 @@ export async function saveApiKey(installDir, apiKey) {
   const file = path.join(installDir, "secrets.json");
   const stored = await readJsonFile(file);
   stored.apiKey = apiKey;
-  await writePrivateFile(
-    file,
-    JSON.stringify(stored, null, 2) + "\n",
-  );
-}
-
-function runCommand(command, args, options, spawnProcess) {
-  return new Promise((resolve, reject) => {
-    const child = spawnProcess(command, args, { stdio: "inherit", shell: false, ...options });
-    child.once("error", reject);
-    child.once("exit", (code) =>
-      code === 0 ? resolve() : reject(new Error(`${command} exited with code ${code}`)),
-    );
-  });
-}
-
-/** Resolve the npm `latest` dist-tag to a concrete version so state stays truthful. */
-export async function resolveLatestVersion(fetchImpl = globalThis.fetch) {
-  const response = await fetchImpl(LATEST_URL, {
-    headers: { accept: "application/json", "user-agent": "ptygate-ninerouter-installer" },
-  });
-  if (!response.ok) throw new Error(`Could not fetch 9router version info (HTTP ${response.status})`);
-  const body = await response.json();
-  if (!body?.version || typeof body.version !== "string") {
-    throw new Error("npm registry did not return a 9router version");
-  }
-  return body.version;
-}
-
-/**
- * 9router loads wreq-js on demand from <DATA_DIR>/runtime for opencode requests.
- * Preinstall it so the first model request never triggers a nested npm install
- * and the allowScripts policy in this repo does not have to cover that separate
- * runtime project.
- */
-async function ensureWreqJs(installDir, npmEnv, spawnProcess, log) {
-  const runtimeDir = path.join(installDir, "data", "runtime");
-  const packagePath = path.join(runtimeDir, "package.json");
-  const modulePath = path.join(runtimeDir, "node_modules", "wreq-js", "package.json");
-  if (fsSync.existsSync(modulePath)) return;
-
-  await fs.mkdir(runtimeDir, { recursive: true });
-  if (!fsSync.existsSync(packagePath)) {
-    await fs.writeFile(
-      packagePath,
-      `${JSON.stringify({ name: "9router-runtime", private: true }, null, 2)}\n`,
-    );
-  }
-  log(`[9router] installing wreq-js into ${runtimeDir}`);
-  try {
-    await runCommand(
-      process.platform === "win32" ? "npm.cmd" : "npm",
-      ["install", "--global=false", "--no-audit", "--no-fund", "--prefer-online", `wreq-js@${WREQ_JS_VERSION}`],
-      { cwd: runtimeDir, env: npmEnv, stdio: "ignore" },
-      spawnProcess,
-    );
-    log("[9router] wreq-js ready");
-  } catch (error) {
-    // Other providers work without it; do not take the whole gateway down.
-    log(`[9router] could not preinstall wreq-js: ${error.message}`);
-  }
-}
-
-/**
- * Install the published npm package into HOME so ptygate never needs a global
- * npm prefix. An existing install is reused when it matches the pinned version
- * or when update checks are explicitly disabled.
- */
-export async function prepareInstall(installDir, options = {}) {
-  const {
-    env = process.env,
-    fetchImpl = globalThis.fetch,
-    spawnProcess = spawn,
-    log = (...args) => logger.log(...args),
-  } = options;
-  const requested = env.NINEROUTER_VERSION || DEFAULT_VERSION;
-  const skipUpdate = env.NINEROUTER_SKIP_UPDATE === "1";
-  const serverPath = path.join(installDir, "node_modules", "9router", "app", "custom-server.js");
-  const statePath = path.join(installDir, "install.json");
-
-  await fs.mkdir(installDir, { recursive: true });
-  const tmpDir = path.join(path.dirname(installDir), "tmp");
-  await fs.mkdir(tmpDir, { recursive: true }).catch(() => {});
-  const npmEnv = {
-    ...env,
-    DATA_DIR: path.join(installDir, "data"),
-    TMPDIR: env.TMPDIR || tmpDir,
-    npm_config_cache: env.npm_config_cache || path.join(path.dirname(installDir), ".npm"),
-    npm_config_audit: "false",
-    npm_config_fund: "false",
-  };
-  const finish = async (result) => {
-    await ensureWreqJs(installDir, npmEnv, spawnProcess, log);
-    return result;
-  };
-  const packagePath = path.join(installDir, "package.json");
-  if (!fsSync.existsSync(packagePath)) {
-    await fs.writeFile(
-      packagePath,
-      `${JSON.stringify({ name: "ptygate-ninerouter", private: true, version: "1.0.0" }, null, 2)}\n`,
-    );
-  }
-
-  let state = await readJsonFile(statePath);
-  const installed = await fs.stat(serverPath).then(
-    (stat) => stat.isFile(),
-    () => false,
-  );
-  if (installed && skipUpdate) {
-    return finish({ cwd: path.dirname(serverPath), serverPath, version: state.version || requested });
-  }
-
-  let version = requested;
-  let versionCheckFailed = false;
-  if (requested === "latest") {
-    try {
-      version = await resolveLatestVersion(fetchImpl);
-    } catch (error) {
-      if (!installed) throw new Error(`Could not resolve latest 9router version: ${error.message}`);
-      versionCheckFailed = true;
-      version = state.version || requested;
-      log(`[9router] latest-version check failed, reusing installed package: ${error.message}`);
-    }
-  }
-  const upToDate = installed &&
-    (versionCheckFailed || (state.arch === process.arch && state.version === version));
-
-  if (upToDate) {
-    return finish({ cwd: path.dirname(serverPath), serverPath, version: state.version || version });
-  }
-
-  log(`[9router] installing 9router@${version} into ${installDir}`);
-  let reused = false;
-  try {
-    await runCommand(
-      process.platform === "win32" ? "npm.cmd" : "npm",
-      ["install", "--prefix", installDir, "--no-save", "--omit=dev", `9router@${version}`],
-      { cwd: installDir, env: npmEnv },
-      spawnProcess,
-    );
-  } catch (error) {
-    if (!installed) throw error;
-    reused = true;
-    log(`[9router] npm install failed, reusing installed package: ${error.message}`);
-  }
-  await fs.access(serverPath);
-  const installedVersion = reused ? state.version || version : version;
-  state = {
-    version: installedVersion,
-    arch: process.arch,
-    installedAt: new Date().toISOString(),
-  };
-  await fs.writeFile(statePath, `${JSON.stringify(state, null, 2)}\n`);
-  log(`[9router] installed 9router@${installedVersion}`);
-  return finish({ cwd: path.dirname(serverPath), serverPath, version: installedVersion });
-}
-
-async function freeLoopbackPort() {
-  const probe = net.createServer();
-  probe.listen(0, "127.0.0.1");
-  await once(probe, "listening");
-  const { port } = probe.address();
-  await new Promise((resolve, reject) => probe.close((err) => (err ? reject(err) : resolve())));
-  return port;
+  await writePrivateFile(file, JSON.stringify(stored, null, 2) + "\n");
 }
 
 export async function selectPort(env = process.env) {
@@ -272,6 +115,7 @@ export function waitReady(child, port, timeoutMs = STARTUP_TIMEOUT_MS) {
     const spawnFailed = (error) => finish(error);
     child.once("exit", exited);
     child.once("error", spawnFailed);
+
     const timer = setInterval(() => {
       const request = http.request(
         { host: "127.0.0.1", port, path: "/api/health", method: "GET" },
@@ -284,6 +128,7 @@ export function waitReady(child, port, timeoutMs = STARTUP_TIMEOUT_MS) {
       request.on("error", () => {});
       request.end();
     }, 500);
+
     const timeout = setTimeout(
       () => finish(new Error(`9router did not become ready within ${Math.round(timeoutMs / 1000)}s`)),
       timeoutMs,
@@ -291,20 +136,6 @@ export function waitReady(child, port, timeoutMs = STARTUP_TIMEOUT_MS) {
   });
 }
 
-async function stopChild(child) {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  const exited = once(child, "exit").catch(() => {});
-  const grace = new Promise((resolve) => setTimeout(resolve, 5000));
-  child.kill("SIGTERM");
-  await Promise.race([exited, grace]);
-  if (child.exitCode === null && child.signalCode === null) {
-    const killed = once(child, "exit").catch(() => {});
-    child.kill("SIGKILL");
-    await killed;
-  }
-}
-
-/** Small JSON helper for ptygate-to-9router management calls over loopback. */
 export function requestJson({ port, path: requestPath, method = "GET", headers = {}, body }) {
   return new Promise((resolve, reject) => {
     const payload = body === undefined ? null : JSON.stringify(body);
@@ -338,50 +169,7 @@ export function requestJson({ port, path: requestPath, method = "GET", headers =
 }
 
 export function rewriteHeaders(headers, prefix = PREFIX, secure = false) {
-  const out = { ...headers };
-  delete out.connection;
-  delete out["keep-alive"];
-  delete out["transfer-encoding"];
-  if (out.location) {
-    out.location = out.location.replace(/^\/(?!9router(?:\/|$))/i, `${prefix}/`);
-  }
-  const cookies = out["set-cookie"];
-  if (cookies) {
-    out["set-cookie"] = (Array.isArray(cookies) ? cookies : [cookies]).map((cookie) => {
-      let value = cookie.replace(/;\s*Path=\//i, `; Path=${prefix}/`);
-      if (secure && !/(?:^|;)\s*Secure(?:;|$)/i.test(value)) value += "; Secure";
-      return value;
-    });
-  }
-  return out;
-}
-
-export function forwardHeaders(req) {
-  const headers = { ...req.headers };
-  for (const key of Object.keys(headers)) {
-    const lower = key.toLowerCase();
-    if (
-      lower === "connection" ||
-      lower === "keep-alive" ||
-      lower === "proxy-authorization" ||
-      lower.startsWith("x-9r-") ||
-      lower === "x-forwarded-for" ||
-      lower === "x-real-ip"
-    ) {
-      delete headers[key];
-    }
-  }
-  if (headers.cookie) {
-    const cookies = headers.cookie
-      .split(";")
-      .map((part) => part.trim())
-      .filter((part) => part && !/^wt_session=/i.test(part));
-    if (cookies.length) headers.cookie = cookies.join("; ");
-    else delete headers.cookie;
-  }
-  // Buffering rewriteable responses needs plain text, not compressed bytes.
-  headers["accept-encoding"] = "identity";
-  return headers;
+  return rewriteUpstreamResponseHeaders(headers, { prefix, secure });
 }
 
 /** Rewrite root-relative dashboard/API paths emitted by Next.js into the mount prefix. */
@@ -398,73 +186,19 @@ function isRewriteable(contentType) {
 }
 
 export function createProxy({ origin, prefix = PREFIX, secure = false }) {
-  return (req, res) => {
-    if (req.url === prefix) {
-      res.writeHead(308, { location: `${prefix}/` }).end();
-      return;
-    }
-    const target = req.url.slice(prefix.length) || "/";
-    const headers = forwardHeaders(req);
-    const client = http.request(
-      `${origin}${target}`,
-      { method: req.method, headers },
-      (upstream) => {
-        const responseHeaders = rewriteHeaders(upstream.headers, prefix, secure);
-        const shouldRewrite = isRewriteable(responseHeaders["content-type"]) &&
-          (upstream.statusCode ?? 500) < 400;
-        if (!shouldRewrite) {
-          res.writeHead(upstream.statusCode || 502, responseHeaders);
-          upstream.pipe(res);
-          return;
-        }
-
-        const declared = Number(responseHeaders["content-length"]);
-        if (Number.isSafeInteger(declared) && declared > REWRITE_LIMIT) {
-          res.writeHead(upstream.statusCode || 502, responseHeaders);
-          upstream.pipe(res);
-          return;
-        }
-
-        const chunks = [];
-        let size = 0;
-        let overflowed = false;
-        upstream.on("data", (chunk) => {
-          size += chunk.length;
-          if (size > REWRITE_LIMIT) {
-            if (!overflowed) {
-              overflowed = true;
-              res.writeHead(upstream.statusCode || 502, responseHeaders);
-              for (const prior of chunks) res.write(prior);
-              chunks.length = 0;
-            }
-            res.write(chunk);
-          } else {
-            chunks.push(chunk);
-          }
-        });
-        upstream.on("error", () => {
-          if (!res.headersSent) res.writeHead(502);
-          res.end();
-        });
-        upstream.on("end", () => {
-          if (overflowed) {
-            res.end();
-            return;
-          }
-          const body = Buffer.from(rewriteBody(Buffer.concat(chunks), prefix), "utf8");
-          delete responseHeaders["content-encoding"];
-          responseHeaders["content-length"] = String(body.length);
-          res.writeHead(upstream.statusCode || 200, responseHeaders);
-          res.end(body);
-        });
-      },
-    );
-    client.on("error", () => {
-      if (!res.headersSent) res.writeHead(502);
-      res.end("9router gateway unavailable\n");
-    });
-    req.pipe(client);
-  };
+  return createHttpProxy({
+    origin,
+    prefix,
+    secure,
+    stripHeaders: ["x-forwarded-for", "x-real-ip"],
+    stripPrefixes: ["x-9r-"],
+    forceIdentityEncoding: true,
+    shouldTransform: (_url, _req, upstream, responseHeaders) =>
+      Boolean(upstream && responseHeaders && isRewriteable(responseHeaders["content-type"])),
+    transformBody: (raw, p) => rewriteBody(raw, p),
+    maxTransformBytes: REWRITE_LIMIT,
+    unavailableMessage: "9router gateway unavailable\n",
+  });
 }
 
 async function ensureApiKey(installDir, identity, port, env, log) {
@@ -478,6 +212,9 @@ async function ensureApiKey(installDir, identity, port, env, log) {
   let apiKey = requested && keys.some((key) => key.key === requested && key.isActive !== false)
     ? requested
     : null;
+  if (requested && !apiKey) {
+    log("[9router] NINEROUTER_API_KEY was not found in 9router database; falling back to managed key");
+  }
   if (!apiKey) {
     apiKey = keys.find((key) => key.name === "ptygate" && key.isActive !== false)?.key ||
       keys.find((key) => key.isActive !== false)?.key;
@@ -502,6 +239,21 @@ async function ensureApiKey(installDir, identity, port, env, log) {
   return apiKey;
 }
 
+function chooseMaxOldSpaceMb(env) {
+  const configured = Number(env.NINEROUTER_MAX_OLD_SPACE_MB);
+  if (Number.isInteger(configured) && configured >= 128) return configured;
+  try {
+    const raw = fsSync.readFileSync("/sys/fs/cgroup/memory.max", "utf8").trim();
+    if (raw && raw !== "max") {
+      const mb = Math.floor(Number(raw) / (1024 * 1024));
+      if (Number.isFinite(mb) && mb > 0 && mb <= 768) return 384;
+    }
+  } catch {
+    /* not cgroup-capped */
+  }
+  return 512;
+}
+
 export function createNinerouterModule({
   spawnProcess = spawn,
   fetchImpl = globalThis.fetch,
@@ -517,6 +269,7 @@ export function createNinerouterModule({
       let active = null;
       let startupError = null;
       let child = null;
+      let shuttingDown = false;
       let stopping = null;
       let secrets = null;
 
@@ -538,49 +291,12 @@ export function createNinerouterModule({
         routes.route(method, `${PREFIX}/*path`, dispatch);
       }
 
-      websocket.onUpgrade((req, socket, head) => {
-        let url;
-        try {
-          url = new URL(req.url, `http://${req.headers.host || "127.0.0.1"}`);
-        } catch {
-          return false;
-        }
-        if (url.pathname !== PREFIX && !url.pathname.startsWith(`${PREFIX}/`)) return false;
-        if (!active || !active.port) {
-          socket.end("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
-          return true;
-        }
-        const target = `${url.pathname.slice(PREFIX.length) || "/"}${url.search}`;
-        const upstream = net.connect(active.port, "127.0.0.1", () => {
-          const lines = [
-            `GET ${target} HTTP/1.1`,
-            `Host: ${req.headers.host || "127.0.0.1"}`,
-            "Connection: Upgrade",
-            "Upgrade: websocket",
-          ];
-          for (const [key, value] of Object.entries(req.headers)) {
-            const lower = key.toLowerCase();
-            if (["host", "connection", "upgrade"].includes(lower) || value === undefined) continue;
-            if (lower === "cookie") {
-              const cookies = String(value)
-                .split(";")
-                .map((part) => part.trim())
-                .filter((part) => part && !/^wt_session=/i.test(part));
-              if (cookies.length) lines.push(`Cookie: ${cookies.join("; ")}`);
-              continue;
-            }
-            lines.push(`${key}: ${Array.isArray(value) ? value.join(", ") : value}`);
-          }
-          upstream.write(`${lines.join("\r\n")}\r\n\r\n`);
-          if (head.length) upstream.write(head);
-          socket.pipe(upstream).pipe(socket);
-        });
-        upstream.on("error", () =>
-          socket.end("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"),
-        );
-        socket.on("error", () => upstream.destroy());
-        return true;
-      });
+      websocket.onUpgrade(createWsUpgradeProxy({
+        prefix: PREFIX,
+        getPort: () => active?.port ?? null,
+        stripHeaders: ["x-forwarded-for", "x-real-ip"],
+        stripPrefixes: ["x-9r-"],
+      }));
 
       try {
         const installDir = path.join(config.homeDir, ".ptygate", "ninerouter");
@@ -592,12 +308,20 @@ export function createNinerouterModule({
           throw new Error("9router loopback port must be between 1024 and 65535");
         }
 
+        const runtimeEnv = await prepareChildEnv({
+          serverPath: prepared.serverPath,
+          dataDir: secrets.dataDir,
+          env,
+          log,
+        });
         const tmpDir = path.join(config.homeDir, "tmp");
         await fs.mkdir(tmpDir, { recursive: true }).catch(() => {});
-        child = spawnProcess(process.execPath, ["--max-old-space-size=384", prepared.serverPath], {
+        const heapMb = chooseMaxOldSpaceMb(env);
+
+        child = spawnProcess(process.execPath, [`--max-old-space-size=${heapMb}`, prepared.serverPath], {
           cwd: prepared.cwd,
           env: {
-            ...env,
+            ...runtimeEnv,
             PORT: String(port),
             HOSTNAME: "127.0.0.1",
             DATA_DIR: secrets.dataDir,
@@ -608,6 +332,7 @@ export function createNinerouterModule({
           stdio: ["ignore", "pipe", "pipe"],
           shell: false,
         });
+
         const redact = (text) => {
           let redacted = text;
           for (const secret of [secrets.apiKey, secrets.dashboardPassword, secrets.cliToken]) {
@@ -615,29 +340,8 @@ export function createNinerouterModule({
           }
           return redacted;
         };
-        const forward = (stream) => {
-          if (!stream) return;
-          let pending = "";
-          stream.on("data", (chunk) => {
-            pending += chunk.toString();
-            let index;
-            while ((index = pending.indexOf("\n")) >= 0) {
-              const line = pending.slice(0, index);
-              pending = pending.slice(index + 1);
-              log(`[9router] ${redact(line)}`);
-            }
-            if (pending.length > 8192) {
-              log(`[9router] ${redact(pending)}`);
-              pending = "";
-            }
-          });
-          stream.on("end", () => {
-            if (pending) log(`[9router] ${redact(pending)}`);
-            pending = "";
-          });
-        };
-        forward(child.stdout);
-        forward(child.stderr);
+        forwardChildLogs(child, "9router", { redact, log });
+
         await waitReady(child, port);
         secrets.apiKey = await ensureApiKey(installDir, secrets, port, env, log);
 
@@ -651,6 +355,15 @@ export function createNinerouterModule({
             secure: config.secureCookie,
           }),
         };
+
+        child.once("exit", (code, signal) => {
+          if (!shuttingDown && active?.child === child) {
+            startupError = new Error(`9router exited unexpectedly (code ${code}, signal ${signal})`);
+            active = null;
+            log(`[9router] ${startupError.message}`);
+          }
+        });
+
         const publicOrigin =
           env.NINEROUTER_PUBLIC_URL?.replace(/\/+$/, "") ||
           `${config.secureCookie ? "https" : "http"}://localhost:${config.port}`;
@@ -661,13 +374,14 @@ export function createNinerouterModule({
         log(`[9router] Dashboard password: ${secrets.dashboardPassword}`);
       } catch (error) {
         startupError = error;
-        if (child && !active) await stopChild(child);
+        if (child && !active) await stopChildProcess(child);
         log(`[9router] gateway unavailable: ${error.message}`);
       }
 
       return async () => {
         if (stopping) return stopping;
-        stopping = child ? stopChild(child) : Promise.resolve();
+        shuttingDown = true;
+        stopping = child ? stopChildProcess(child) : Promise.resolve();
         return stopping;
       };
     },

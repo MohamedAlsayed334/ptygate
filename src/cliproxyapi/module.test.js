@@ -316,3 +316,57 @@ test("readiness retries unsuccessful responses and rejects on child error", asyn
   await waitReady(child, server.address().port, "test-key", 2000);
   assert.ok(count >= 2);
 });
+
+test("prepareInstall falls back to web redirect on GitHub API 403 and upgrades to newer versions", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "cpa-upgrade-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const stage = path.join(root, "stage");
+  await fs.mkdir(stage, { recursive: true });
+  const makeTar = (content) => {
+    fsSync.writeFileSync(path.join(stage, "cli-proxy-api"), content, { mode: 0o755 });
+    const p = path.join(root, `payload-${Math.random().toString(16).slice(2)}.tar.gz`);
+    execFileSync("tar", ["-czf", p, "-C", stage, "cli-proxy-api"]);
+    return { path: p, buf: fsSync.readFileSync(p), digest: createHash("sha256").update(fsSync.readFileSync(p)).digest("hex") };
+  };
+  const v1 = makeTar("#!/bin/sh\necho v1\n");
+  const v2 = makeTar("#!/bin/sh\necho v2\n");
+  const arch = process.arch === "arm64" ? "aarch64" : "amd64";
+  const suffix = `linux_${arch}${detectLibc() === "musl" ? "_no-plugin" : ""}.tar.gz`;
+  const a1 = `CLIProxyAPI_8.0.80_${suffix}`;
+  const a2 = `CLIProxyAPI_8.0.90_${suffix}`;
+
+  let current = { tag: "v8.0.80", name: a1, tar: v1 };
+  let releaseChecks = 0;
+  const fetchImpl = async (url) => {
+    if (url.startsWith("https://api.github.com/")) {
+      releaseChecks += 1;
+      return new Response("rate limited", { status: 403 });
+    }
+    if (url === "https://github.com/router-for-me/CLIProxyAPI/releases/latest") {
+      return new Response(null, { status: 302, headers: { location: `https://github.com/router-for-me/CLIProxyAPI/releases/tag/${current.tag}` } });
+    }
+    if (url.endsWith(`/${current.name}`)) return new Response(current.tar.buf, { status: 200 });
+    if (url.endsWith("/checksums.txt")) {
+      // Include a decoy prefixed filename to verify exact filename matching.
+      return new Response(`${"0".repeat(64)}  prefix_${current.name}\n${current.tar.digest}  ${current.name}\n`, { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  const installDir = path.join(root, "install");
+  const first = await prepareInstall(installDir, { env: {}, fetchImpl, log() {} });
+  assert.equal(first.version, "v8.0.80");
+  assert.match(await fs.readFile(first.binary, "utf8"), /echo v1/);
+
+  // SKIP_UPDATE=1 with CLIPROXYAPI_VERSION=latest must not perform a release check.
+  const checksBeforeSkip = releaseChecks;
+  const skipped = await prepareInstall(installDir, { env: { CLIPROXYAPI_SKIP_UPDATE: "1", CLIPROXYAPI_VERSION: "latest" }, fetchImpl, log() {} });
+  assert.equal(skipped.version, "v8.0.80");
+  assert.equal(releaseChecks, checksBeforeSkip);
+
+  // Default behavior follows latest and upgrades cleanly.
+  current = { tag: "v8.0.90", name: a2, tar: v2 };
+  const upgraded = await prepareInstall(installDir, { env: {}, fetchImpl, log() {} });
+  assert.equal(upgraded.version, "v8.0.90");
+  assert.match(await fs.readFile(upgraded.binary, "utf8"), /echo v2/);
+});
