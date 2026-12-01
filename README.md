@@ -13,6 +13,28 @@ Deploy it anywhere Node.js runs — your local machine, a Linux/macOS VPS, Docke
 
 ---
 
+## Branches
+
+`main` provides the clean base server (Web Terminal + MCP Server). Feature branches mount extra self-hosted apps on the same single port:
+
+| Branch | App(s) Mounted | What It Adds |
+|---|---|---|
+| [`main`](https://github.com/MohamedAlsayed334/test-server/tree/main) | Web Terminal (`/`) + MCP (`/mcp`) | Core token-protected browser terminal, live metrics, and remote MCP server. |
+| [`feature/cliproxyapi-gateway`](https://github.com/MohamedAlsayed334/test-server/tree/feature/cliproxyapi-gateway) | + **CLIProxyAPI** (`/cpa/`) | Auto-downloads/updates the latest SHA-256-verified CLIProxyAPI binary, exposes OpenAI/Anthropic/Gemini-compatible `/cpa/v1/*` endpoints, and mounts `/cpa/management.html`. |
+| [`feature/9router-gateway`](https://github.com/MohamedAlsayed334/test-server/tree/feature/9router-gateway) | + **9router** (`/9router/`) | Auto-installs/updates the latest `9router` npm package, configures SQLite + `wreq-js`, exposes `/9router/v1/*` model routes, and proxies the `/9router/dashboard` Next.js UI. |
+| [`feature/model-gateway-endpoints`](https://github.com/MohamedAlsayed334/test-server/tree/feature/model-gateway-endpoints) | + **CLIProxyAPI** (`/cpa/`) & **9router** (`/9router/`) | Dual gateway setup running both CLIProxyAPI and 9router side by side on the same `ptygate` port. |
+| [`feature/deepseek-harness`](https://github.com/MohamedAlsayed334/test-server/tree/feature/deepseek-harness) | + **DeepSeek Harness** (`/ai/`) | Auto-installs/updates the latest `@deepseek-ai/dsh` release (requires Node.js `>=24.9`) and gates its UI and WebSockets behind `ptygate`'s login session. |
+
+Switch to or clone a specific branch:
+
+```sh
+git clone -b <branch-name> https://github.com/MohamedAlsayed334/test-server.git
+# or inside an existing clone:
+git checkout <branch-name>
+```
+
+---
+
 ## Quick Start
 
 ### Prerequisites
