@@ -1,6 +1,12 @@
 import pty from "node-pty";
 import { logger } from "./logger.js";
 
+function clampInt(value, min, max, fallback) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(min, Math.min(max, Math.trunc(num)));
+}
+
 /**
  * Manages an individual PTY instance with a bounded ring buffer for session resume.
  */
@@ -8,15 +14,14 @@ export class PtyInstance {
   constructor(sessionId, config, initialCols = 80, initialRows = 24) {
     this.sessionId = sessionId;
     this.config = config;
-    this.cols = Math.max(20, Math.min(500, initialCols));
-    this.rows = Math.max(5, Math.min(200, initialRows));
+    this.cols = clampInt(initialCols, 20, 500, 80);
+    this.rows = clampInt(initialRows, 5, 200, 24);
 
     this.activeWs = null;
     this.graceTimer = null;
     this.killTimer = null;
     this.closed = false;
 
-    // Ring buffer of chunks
     this.ringBuffer = [];
     this.ringBufferBytes = 0;
     this.maxReplayBytes = config.maxReplayBytes || 262_144; // 256 KiB
@@ -67,8 +72,15 @@ export class PtyInstance {
         this.ringBuffer.shift();
         this.ringBufferBytes -= first.length;
       } else {
-        this.ringBuffer[0] = first.subarray(excess);
-        this.ringBufferBytes -= excess;
+        let trimmed = first.subarray(excess);
+        let skipped = 0;
+        // Drop orphaned UTF-8 continuation bytes so replay starts on a valid code point.
+        while (skipped < trimmed.length && (trimmed[skipped] & 0xc0) === 0x80) {
+          skipped += 1;
+        }
+        trimmed = trimmed.subarray(skipped);
+        this.ringBuffer[0] = trimmed;
+        this.ringBufferBytes -= excess + skipped;
         break;
       }
     }
@@ -83,7 +95,6 @@ export class PtyInstance {
     this.clearTimers();
 
     if (this.activeWs && this.activeWs !== ws) {
-      // Replaced by newer socket
       const old = this.activeWs;
       this.activeWs = null;
       try {
@@ -112,8 +123,8 @@ export class PtyInstance {
   }
 
   resize(cols, rows) {
-    this.cols = Math.max(20, Math.min(500, Number(cols) || 80));
-    this.rows = Math.max(5, Math.min(200, Number(rows) || 24));
+    this.cols = clampInt(cols, 20, 500, 80);
+    this.rows = clampInt(rows, 5, 200, 24);
     if (this.term && !this.closed) {
       try {
         this.term.resize(this.cols, this.rows);
@@ -128,7 +139,7 @@ export class PtyInstance {
     if (this.closed) return;
 
     this.graceTimer = setTimeout(() => {
-      logger.log(`[pty] resume grace expired for sid=${this.sessionId}, terminating pid=${this.pid}`);
+      logger.log(`[pty] resume grace expired for sid=${this.sessionId.slice(0, 8)}..., terminating pid=${this.pid}`);
       this.destroy();
     }, this.config.resumeGraceMs);
     this.graceTimer.unref?.();
@@ -157,7 +168,7 @@ export class PtyInstance {
           type: "exit",
           code: exitCode ?? 0,
           signal: signame,
-          exitCode: exitCode ?? 0, // compatibility
+          exitCode: exitCode ?? 0,
         }));
       } catch {
         /* ignore */

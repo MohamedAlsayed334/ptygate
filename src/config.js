@@ -2,6 +2,7 @@ import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { parseTrustProxy } from "./ip_policy.js";
 
 /**
  * Detect current user safely.
@@ -32,29 +33,53 @@ export function getHomeDir() {
   return home;
 }
 
-function loadDotEnv(env) {
-  const file = path.resolve(process.cwd(), ".env");
+function firstNonEmpty(...values) {
+  for (const val of values) {
+    if (val !== undefined && val !== null && String(val).trim() !== "") {
+      return String(val).trim();
+    }
+  }
+  return undefined;
+}
+
+function parseBool(value) {
+  if (typeof value !== "string") return Boolean(value);
+  const norm = value.trim().toLowerCase();
+  return norm === "1" || norm === "true" || norm === "yes";
+}
+
+function parseEnvValue(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const quote = trimmed[0];
+  if ((quote === '"' || quote === "'") && trimmed.length >= 2) {
+    const endIdx = trimmed.indexOf(quote, 1);
+    if (endIdx !== -1 && /^\s*(?:#.*)?$/.test(trimmed.slice(endIdx + 1))) {
+      return trimmed.slice(1, endIdx);
+    }
+  }
+  return trimmed.replace(/\s+#.*$/, "").trim();
+}
+
+export function loadDotEnv(env, cwd = process.cwd()) {
+  const file = path.resolve(cwd, ".env");
   if (!fs.existsSync(file)) return;
   for (const line of fs.readFileSync(file, "utf8").split(/\r?\n/)) {
-    const match = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/);
-    if (!match || Object.hasOwn(env, match[1])) continue;
-    let value = match[2];
-    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
-      value = value.slice(1, -1);
-    } else {
-      value = value.replace(/\s+#.*$/, "").trim();
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const match = trimmed.match(/^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/);
+    if (!match) continue;
+    const key = match[1];
+    // Existing non-empty process/panel environment variables always take precedence.
+    if (Object.hasOwn(env, key) && String(env[key] ?? "").trim() !== "") continue;
+    const parsed = parseEnvValue(match[2]);
+    if (parsed !== "") {
+      env[key] = parsed;
     }
-    env[match[1]] = value;
   }
 }
 
-/**
- * Resolve hosting configuration from optional flags and environment values.
- */
-export function loadConfig(argv = process.argv, env = process.env) {
-  loadDotEnv(env);
-
-  // Parse command line arguments
+function parseCliFlags(argv) {
   const flags = {};
   for (let i = 2; i < argv.length; i++) {
     const arg = argv[i];
@@ -82,56 +107,62 @@ export function loadConfig(argv = process.argv, env = process.env) {
       flags.allowedIps = argv[++i];
     } else if (arg.startsWith("--allowed-ips=")) {
       flags.allowedIps = arg.slice("--allowed-ips=".length);
+    } else if (arg === "--trust-proxy" && i + 1 < argv.length) {
+      flags.trustProxy = argv[++i];
+    } else if (arg.startsWith("--trust-proxy=")) {
+      flags.trustProxy = arg.slice("--trust-proxy=".length);
     } else if (arg === "--log-level" && i + 1 < argv.length) {
       flags.logLevel = argv[++i];
     } else if (arg.startsWith("--log-level=")) {
       flags.logLevel = arg.slice("--log-level=".length);
     }
   }
+  return flags;
+}
 
-  // Prefer a hosting-panel port; .env PORT is the local fallback.
-  const rawPort = flags.port ?? env.PORT ?? env.SERVER_PORT ?? env.PTYGATE_PORT;
+/**
+ * Resolve runtime configuration from CLI flags, environment variables, and .env fallback.
+ */
+export function loadConfig(argv = process.argv, env = process.env, options = {}) {
+  if (options.loadEnvFile !== false) {
+    loadDotEnv(env, options.cwd);
+  }
+
+  const flags = parseCliFlags(argv);
+
+  // Port is mandatory: CLI flag > PORT > SERVER_PORT > PTYGATE_PORT
+  const rawPort = firstNonEmpty(flags.port, env.PORT, env.SERVER_PORT, env.PTYGATE_PORT);
   if (!rawPort) {
-    throw new Error("No port configured. Set PORT in the hosting panel or copy .env.example to .env and set PORT.");
+    throw new Error(
+      "No port configured. Set PORT (or SERVER_PORT / PTYGATE_PORT) in your environment or .env, or pass --port <num>.",
+    );
   }
   const port = Number(rawPort);
   if (!Number.isInteger(port) || port <= 0 || port > 65535) {
     throw new Error(`Invalid port: "${rawPort}". Must be an integer between 1 and 65535.`);
   }
 
-  // Hosted containers must listen on all interfaces for the platform proxy.
-  // HOST/PTYGATE_HOST can still override this when intentionally needed.
-  let host = flags.host ?? env.HOST;
-  if (!host) host = "0.0.0.0";
+  const host = firstNonEmpty(flags.host, env.HOST, env.PTYGATE_HOST) ?? "0.0.0.0";
+  const localConsole = Boolean(flags.console || parseBool(env.LOCAL_CONSOLE));
 
-  // CONSOLE resolution
-  // CLI --console > LOCAL_CONSOLE === "1"
-  const localConsole = Boolean(flags.console || env.LOCAL_CONSOLE === "1");
-
-  // IP MODE & ALLOWED_IPS
-  // Public access is the default for hosted web terminals. The login token
-  // remains required; allowlist mode can be explicitly enabled if desired.
-  let ipMode = flags.ipMode;
+  let ipMode = firstNonEmpty(flags.ipMode);
   if (!ipMode) {
-    if (env.ALLOW_PRIVATE_ONLY === "1" || env.ALLOW_PRIVATE_ONLY === "true") {
-      ipMode = "allowlist";
-    } else {
-      ipMode = "any";
-    }
+    ipMode = parseBool(env.ALLOW_PRIVATE_ONLY) ? "allowlist" : "any";
   }
   if (ipMode !== "allowlist" && ipMode !== "any") {
     throw new Error(`Invalid ip-mode: "${ipMode}". Must be "allowlist" or "any".`);
   }
 
-  const rawAllowedIps = flags.allowedIps ?? env.ALLOWED_IPS ?? "";
+  const rawAllowedIps = firstNonEmpty(flags.allowedIps, env.ALLOWED_IPS) ?? "";
   const allowedIps = rawAllowedIps
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
 
-  // TOKEN resolution
-  // CLI --token > TERMINAL_TOKEN > generated
-  const tokenEnv = flags.token ?? env.TERMINAL_TOKEN;
+  const trustProxy = parseTrustProxy(firstNonEmpty(flags.trustProxy, env.TRUST_PROXY));
+
+  // Token: CLI --token > TERMINAL_TOKEN > random one-time token for this run
+  const tokenEnv = firstNonEmpty(flags.token, env.TERMINAL_TOKEN);
   let token = tokenEnv;
   let isGeneratedToken = false;
   if (!token) {
@@ -141,25 +172,12 @@ export function loadConfig(argv = process.argv, env = process.env) {
     throw new Error("TERMINAL_TOKEN must be at least 16 characters. Refusing to start.");
   }
 
-  // SHELL resolution
-  const shell = env.SHELL_BIN || env.SHELL || "/bin/bash";
+  const shell = firstNonEmpty(env.SHELL_BIN, env.SHELL) ?? "/bin/bash";
+  const secureCookie = parseBool(env.COOKIE_SECURE);
+  const logLevel = firstNonEmpty(flags.logLevel) ?? "info";
 
-  // COOKIE SECURE flag
-  const secureCookie = env.COOKIE_SECURE === "1";
-
-  // LOG LEVEL
-  const logLevel = flags.logLevel ?? "info";
-
-  // CAPACITY & LIMITS
-  const sessionTtlMs = 12 * 60 * 60 * 1000; // 12h
-  const resumeGraceMs = Number(env.RESUME_GRACE_MS) || 300_000; // 5 min default
-  const maxPtysTotal = 8;
-  const maxPtysPerSession = 4;
-  const maxInputBytes = 64 * 1024; // 64 KiB
-  const maxReplayBytes = 262_144; // 256 KiB ring buffer
-
-  const homeDir = getHomeDir();
-  const currentUser = getCurrentUser();
+  const parsedGrace = Number(firstNonEmpty(env.RESUME_GRACE_MS));
+  const resumeGraceMs = Number.isFinite(parsedGrace) && parsedGrace >= 0 ? parsedGrace : 300_000;
 
   return {
     flags,
@@ -169,18 +187,19 @@ export function loadConfig(argv = process.argv, env = process.env) {
     ipMode,
     allowPrivateOnly: ipMode === "allowlist",
     allowedIps,
+    trustProxy,
     token,
     isGeneratedToken,
     shell,
     secureCookie,
     logLevel,
-    sessionTtlMs,
+    sessionTtlMs: 12 * 60 * 60 * 1000, // 12h
     resumeGraceMs,
-    maxPtysTotal,
-    maxPtysPerSession,
-    maxInputBytes,
-    maxReplayBytes,
-    homeDir,
-    currentUser,
+    maxPtysTotal: 8,
+    maxPtysPerSession: 4,
+    maxInputBytes: 64 * 1024, // 64 KiB
+    maxReplayBytes: 262_144, // 256 KiB ring buffer
+    homeDir: getHomeDir(),
+    currentUser: getCurrentUser(),
   };
 }

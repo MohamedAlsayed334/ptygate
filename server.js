@@ -14,17 +14,17 @@ import { parseCookies } from "./src/auth.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-// Handle CLI help before starting the server.
 if (process.argv.includes("--help") || process.argv.includes("-h")) {
   process.stdout.write(
-    `ptygate - browser web terminal\n\n` +
+    `ptygate - web terminal, MCP server, and modular app host\n\n` +
       `Usage: node server.js [options]\n\n` +
       `Options:\n` +
-      `  --port <num>            Port to listen on (or set PORT / SERVER_PORT)\n` +
+      `  --port <num>            Port to listen on (or set PORT / SERVER_PORT / PTYGATE_PORT)\n` +
       `  --host <addr>           Host address to bind to (default: 0.0.0.0)\n` +
       `  --token <token>         Authentication token (min 16 chars)\n` +
       `  --ip-mode <mode>        IP mode: allowlist or any (default: any)\n` +
       `  --allowed-ips <list>    Optional comma-separated IP/CIDR allowlist\n` +
+      `  --trust-proxy <val>     Trusted proxy policy (e.g. 1, loopback, or proxy IP/CIDR)\n` +
       `  --console               Bridge local terminal to shell\n` +
       `  --help, -h              Show this help message and exit\n`,
   );
@@ -70,23 +70,22 @@ const services = {
     return {};
   },
 };
+
 const host = await createModuleHost(config, services, __dirname);
 const app = host.app;
 server.on("request", app);
 server.on("upgrade", (req, socket, head) => {
+  if (socket.destroyed || wsHandler.didHandle(socket)) return;
   if (host.handleUpgrade(req, socket, head)) return;
+  if (!socket.destroyed) {
+    socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+  }
 });
 
 server.listen(config.port, config.host, () => {
-  logger.log(`Web terminal listening on ${config.host}:${config.port}`);
+  logger.log(`ptygate listening on ${config.host}:${config.port}`);
   logger.log(`Access token: ${config.token}${config.isGeneratedToken ? " (generated for this run)" : ""}`);
   logger.log(`Shell: ${config.shell}`);
-
-  if (!config.currentUser) {
-    logger.log("");
-    logger.log(`  warning: uid ${process.getuid?.()} has no /etc/passwd entry.`);
-    logger.log("  Shells will show 'I have no name!' and whoami/ps will fail.");
-  }
   logger.log("");
 
   if (config.localConsole) {
@@ -94,14 +93,19 @@ server.listen(config.port, config.host, () => {
   }
 });
 
-// Protect process from unexpected network errors
 process.on("uncaughtException", (err) => {
   logger.log(`[fatal] uncaught exception: ${err?.stack || err}`);
 });
 
-// Graceful termination
+process.on("unhandledRejection", (reason) => {
+  logger.log(`[fatal] unhandled rejection: ${reason?.stack || reason}`);
+});
+
+let shuttingDown = false;
 for (const sig of ["SIGINT", "SIGTERM"]) {
   process.on(sig, async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     logger.flushLogBuffer();
     process.stderr.write("\nshutting down\n");
     localConsole.stop();
@@ -109,6 +113,7 @@ for (const sig of ["SIGINT", "SIGTERM"]) {
     await host.close().catch((err) => logger.log(`[shutdown] module cleanup failed: ${err?.message || err}`));
     ptyManager.destroyAll();
     authManager.close();
+    server.closeIdleConnections?.();
     server.close(() => process.exit(0));
     setTimeout(() => process.exit(0), 3000).unref();
   });
