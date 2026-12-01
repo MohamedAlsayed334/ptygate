@@ -1,12 +1,12 @@
 import { WebSocketServer } from "ws";
-import { isIpAllowed, normalizeIp } from "./ip_policy.js";
+import { getClientIp, isIpAllowed, validateOrigin } from "./ip_policy.js";
 import { parseCookies } from "./auth.js";
 import { logger } from "./logger.js";
 
 /**
  * Reject WebSocket upgrade attempt with an explicit HTTP response and destroy socket.
  */
-function rejectUpgrade(socket, code, text, headers = {}) {
+export function rejectUpgrade(socket, code, text, headers = {}) {
   try {
     let resp = `HTTP/1.1 ${code} ${text}\r\nConnection: close\r\nContent-Type: text/plain\r\n`;
     for (const [k, v] of Object.entries(headers)) {
@@ -30,6 +30,7 @@ function rejectUpgrade(socket, code, text, headers = {}) {
 export function setupWebSocket(server, config, authManager, ptyManager) {
   const handlers = new Map();
   const activeRoutes = new Set();
+  const handledSockets = new WeakSet();
   const wss = new WebSocketServer({
     noServer: true,
     maxPayload: config.maxInputBytes,
@@ -39,18 +40,20 @@ export function setupWebSocket(server, config, authManager, ptyManager) {
     try {
       const route = new URL(req.url, `http://${req.headers.host || "localhost"}`).pathname;
       const registered = handlers.get(route);
-      if (!registered) return rejectUpgrade(socket, 404, "Not Found");
+      // Unknown routes may belong to another module's upgrade handler.
+      if (!registered) return;
+      handledSockets.add(socket);
       if (!activeRoutes.has(route)) return rejectUpgrade(socket, 503, "Service Unavailable");
-      if (!isIpAllowed(req.socket.remoteAddress, config)) return rejectUpgrade(socket, 403, "Forbidden");
+      if (!isIpAllowed(getClientIp(req, config), config)) return rejectUpgrade(socket, 403, "Forbidden");
       registered.handler(req, socket, head);
     } catch (err) {
+      handledSockets.add(socket);
       logger.log(`[ws] upgrade exception: ${err?.message || err}`);
       rejectUpgrade(socket, 400, "Bad Request");
     }
   });
 
   function handleUpgrade(req, socket, head) {
-    // 1. Basic HTTP / WebSocket handshake format verification
     const hostHeader = req.headers.host;
     if (!hostHeader) {
       return rejectUpgrade(socket, 400, "Bad Request: Missing Host header");
@@ -81,38 +84,22 @@ export function setupWebSocket(server, config, authManager, ptyManager) {
       return rejectUpgrade(socket, 400, "Bad Request: Invalid WebSocket Handshake");
     }
 
-    // 2. IP Policy check -> 403
-    // 3. Origin check (CSWSH prevention) -> 403
-    const origin = req.headers.origin;
-    if (origin) {
-      if (origin === "null") {
-        return rejectUpgrade(socket, 403, "Forbidden: Invalid Origin");
-      }
-      try {
-        const originUrl = new URL(origin);
-        if (originUrl.host.toLowerCase() !== hostHeader.toLowerCase()) {
-          return rejectUpgrade(socket, 403, "Forbidden: Origin Mismatch");
-        }
-      } catch {
-        return rejectUpgrade(socket, 403, "Forbidden: Invalid Origin");
-      }
+    const originCheck = validateOrigin(req, config);
+    if (!originCheck.ok) {
+      return rejectUpgrade(socket, 403, `Forbidden: ${originCheck.reason}`);
     }
 
-    // 4. Auth check -> 401. The browser authenticates through /login and
-    // presents its session cookie on the WebSocket connection.
     const cookies = parseCookies(req);
     const sid = cookies.wt_session;
     if (!sid || !authManager.getSession(sid)) {
       return rejectUpgrade(socket, 401, "Unauthorized");
     }
 
-    // 5. Capacity check -> 429
     const existingPty = ptyManager.getPtyForSession(sid);
     if (!existingPty && !ptyManager.hasCapacity()) {
       return rejectUpgrade(socket, 429, "Too Many Requests: Max PTY capacity reached");
     }
 
-    // 6. Subprotocol check -> 426
     const rawProtocols = req.headers["sec-websocket-protocol"] || "";
     const clientProtocols = rawProtocols
       .split(",")
@@ -131,8 +118,8 @@ export function setupWebSocket(server, config, authManager, ptyManager) {
     });
   }
 
-  wss.on("connection", (ws, req, sid, subprotocol) => {
-    const ip = normalizeIp(req.socket.remoteAddress);
+  wss.on("connection", (ws, req, sid) => {
+    const ip = getClientIp(req, config);
     ws.isAlive = true;
     ws.missedPongs = 0;
 
@@ -164,19 +151,18 @@ export function setupWebSocket(server, config, authManager, ptyManager) {
 
     logger.log(`[pty] ${isResumed ? "reattached" : "open"} pid=${ptyInstance.pid} from ${ip}`);
 
-    // Send hello frame FIRST
+    // Never leak the raw HttpOnly session token over WebSocket frames.
     const helloFrame = {
       type: "hello",
       protocol: 1,
       impl: "node",
-      session: sid,
+      session: sid.slice(0, 8),
       cols: ptyInstance.cols,
       rows: ptyInstance.rows,
       resumed: isResumed,
     };
     ws.send(JSON.stringify(helloFrame));
 
-    // If resumed, replay scrollback buffer
     if (isResumed) {
       const replay = ptyInstance.getReplayString();
       if (replay.length > 0) {
@@ -184,25 +170,20 @@ export function setupWebSocket(server, config, authManager, ptyManager) {
       }
     }
 
-    // Attach active ws to pty instance
     ptyInstance.attach(ws);
 
-    // Handle incoming client messages
     ws.on("message", (raw) => {
       let msg;
       try {
         msg = JSON.parse(raw.toString("utf8"));
       } catch {
-        // Malformed JSON must not crash server
         return;
       }
 
       if (msg?.type === "input" && typeof msg.data === "string") {
         ptyInstance.write(msg.data);
       } else if (msg?.type === "resize") {
-        const cols = Number(msg.cols);
-        const rows = Number(msg.rows);
-        ptyInstance.resize(cols, rows);
+        ptyInstance.resize(Number(msg.cols), Number(msg.rows));
       } else if (msg?.type === "detach") {
         ptyInstance.detach();
         try {
@@ -226,7 +207,6 @@ export function setupWebSocket(server, config, authManager, ptyManager) {
     ws.on("error", onDisconnect);
   });
 
-  // Heartbeat ping interval: drop connections missing 2 consecutive pongs
   const heartbeatTimer = setInterval(() => {
     for (const ws of wss.clients) {
       if (ws.missedPongs >= 2) {
@@ -258,6 +238,7 @@ export function setupWebSocket(server, config, authManager, ptyManager) {
       if (handlers.has(route)) activeRoutes.add(route);
     },
     terminalHandler(req, socket, head) { handleUpgrade(req, socket, head); },
+    didHandle: (socket) => handledSockets.has(socket),
     close: () => {
       clearInterval(heartbeatTimer);
       for (const client of wss.clients) {

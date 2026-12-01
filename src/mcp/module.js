@@ -1,14 +1,19 @@
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import express from "express";
 import { parseCookies } from "../auth.js";
+import { getClientIp, validateOrigin } from "../ip_policy.js";
+import { createMetricsCollector } from "../metrics.js";
 
 const SUPPORTED_PROTOCOL_VERSION = "2025-03-26";
 const MAX_EXEC_TIMEOUT_MS = 120_000;
 const DEFAULT_EXEC_TIMEOUT_MS = 30_000;
 const MAX_EXEC_OUTPUT_BYTES = 128 * 1024;
+const MAX_MCP_SESSIONS = 1_000;
+const DEFAULT_MAX_INPUT_BYTES = 64 * 1024;
 
 function textResult(data, isError = false) {
   const text = typeof data === "string" ? data : JSON.stringify(data, null, 2);
@@ -38,30 +43,20 @@ async function readMetric(file) {
   }
 }
 
-async function getContainerInfo(config) {
-  const [memoryCurrent, memoryMax, cpuMax, disk] = await Promise.all([
-    readMetric("/sys/fs/cgroup/memory.current"),
-    readMetric("/sys/fs/cgroup/memory.max"),
-    readMetric("/sys/fs/cgroup/cpu.max"),
-    fs.statfs(config.homeDir).catch(() => null),
-  ]);
-  const memoryUsed = memoryCurrent !== null ? Number(memoryCurrent) : null;
-  const memoryTotal = memoryMax && memoryMax !== "max" ? Number(memoryMax) : null;
-  const diskTotal = disk ? Number(disk.blocks) * Number(disk.bsize) : null;
-  const diskFree = disk ? Number(disk.bavail) * Number(disk.bsize) : null;
-  return {
-    homeDir: config.homeDir,
-    shell: config.shell || "/bin/bash",
-    port: config.port,
-    pid: process.pid,
-    nodeVersion: process.version,
-    platform: process.platform,
-    arch: process.arch,
-    uptimeSec: Math.floor(process.uptime()),
-    cpuMax,
-    memory: memoryUsed === null || memoryTotal === null ? null : { used: memoryUsed, total: memoryTotal },
-    filesystem: diskTotal === null ? null : { used: diskTotal - diskFree, total: diskTotal },
-  };
+function killProcessTree(child, signal) {
+  try {
+    if (process.platform !== "win32" && child.pid) {
+      process.kill(-child.pid, signal);
+      return;
+    }
+  } catch {
+    /* fallback to direct kill */
+  }
+  try {
+    child.kill(signal);
+  } catch {
+    /* process already gone */
+  }
 }
 
 function runCommand(command, { cwd, shell, timeoutMs }) {
@@ -71,6 +66,7 @@ function runCommand(command, { cwd, shell, timeoutMs }) {
       cwd,
       env: { ...process.env, HOME: cwd, TERM: "xterm-256color" },
       stdio: ["ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32",
     });
 
     const stdoutChunks = [];
@@ -80,6 +76,16 @@ function runCommand(command, { cwd, shell, timeoutMs }) {
     let stdoutTruncated = false;
     let stderrTruncated = false;
     let timedOut = false;
+    let settled = false;
+    let forceTimer = null;
+
+    const finish = (payload) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearTimeout(forceTimer);
+      resolve(payload);
+    };
 
     const collect = (chunks, getBytes, setBytes, setTruncated) => (chunk) => {
       const current = getBytes();
@@ -103,17 +109,29 @@ function runCommand(command, { cwd, shell, timeoutMs }) {
 
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill("SIGTERM");
-      setTimeout(() => child.kill("SIGKILL"), 1500).unref?.();
+      killProcessTree(child, "SIGTERM");
+      forceTimer = setTimeout(() => {
+        killProcessTree(child, "SIGKILL");
+        // Ensure timed-out subprocesses that keep stdio open cannot hang the RPC call.
+        finish({
+          exitCode: null,
+          signal: "SIGKILL",
+          timedOut: true,
+          stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+          stderr: Buffer.concat(stderrChunks).toString("utf8"),
+          truncated: stdoutTruncated || stderrTruncated,
+        });
+      }, 1500);
+      forceTimer.unref?.();
     }, boundedTimeout);
     timer.unref?.();
 
     child.on("error", (err) => {
-      clearTimeout(timer);
-      resolve({
+      finish({
         exitCode: null,
         signal: null,
         timedOut,
+        spawnError: true,
         stdout: Buffer.concat(stdoutChunks).toString("utf8"),
         stderr: err.message,
         truncated: stdoutTruncated || stderrTruncated,
@@ -121,8 +139,7 @@ function runCommand(command, { cwd, shell, timeoutMs }) {
     });
 
     child.on("close", (exitCode, signal) => {
-      clearTimeout(timer);
-      resolve({
+      finish({
         exitCode,
         signal,
         timedOut,
@@ -137,11 +154,11 @@ function runCommand(command, { cwd, shell, timeoutMs }) {
 const TOOL_DEFINITIONS = [
   {
     name: "exec",
-    description: "Run a non-interactive shell command in the container and return stdout, stderr, and exitCode.",
+    description: "Run a non-interactive shell command on the host and return stdout, stderr, and exitCode.",
     inputSchema: {
       type: "object",
       properties: {
-        command: { type: "string", description: "Shell command to execute via bash -lc." },
+        command: { type: "string", description: "Shell command to execute via shell -lc." },
         cwd: { type: "string", description: "Working directory (defaults to HOME)." },
         timeoutMs: { type: "number", description: "Timeout in milliseconds (default 30000, max 120000)." },
       },
@@ -213,14 +230,14 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "container_info",
-    description: "Return container environment facts (HOME, port, arch, Node version, and cgroup CPU/RAM/disk usage).",
+    description: "Return environment facts (HOME, port, OS/arch, Node version, CPU/RAM/disk usage).",
     inputSchema: { type: "object", properties: {} },
   },
 ];
 
 /**
  * Create the Streamable HTTP MCP module mounted at /mcp.
- * Exposes terminal and container-control tools shared across all ptygate branches.
+ * Exposes terminal and host-control tools protected by TERMINAL_TOKEN.
  */
 export function createMcpModule(options = {}) {
   const execImpl = options.execImpl || runCommand;
@@ -229,44 +246,69 @@ export function createMcpModule(options = {}) {
     id: "mcp",
     prefix: "/mcp",
     setup({ http, health, config, services }) {
-      const { authManager, ptyManager, normalizeIp } = services;
+      const { authManager, ptyManager } = services;
+      const metricsCollector = createMetricsCollector(config.homeDir);
       const mcpSessions = new Map();
       const mcpPtys = new Set();
+      const sessionTtlMs = config.sessionTtlMs || 12 * 60 * 60 * 1000;
+      const maxInputBytes = config.maxInputBytes || DEFAULT_MAX_INPUT_BYTES;
+
+      const pruneSessions = () => {
+        const now = Date.now();
+        for (const [sid, info] of mcpSessions) {
+          if (now - info.lastSeen > sessionTtlMs) mcpSessions.delete(sid);
+        }
+        while (mcpSessions.size >= MAX_MCP_SESSIONS) {
+          const oldest = mcpSessions.keys().next().value;
+          if (!oldest) break;
+          mcpSessions.delete(oldest);
+        }
+      };
 
       const resolveCwd = (requested) => {
         if (!requested || typeof requested !== "string") return config.homeDir;
         return path.isAbsolute(requested) ? requested : path.resolve(config.homeDir, requested);
       };
 
-      const authorize = (req, res) => {
-        const ip = normalizeIp?.(req.socket.remoteAddress) || "unknown";
-        if (authManager.isLockedOut(ip)) {
-          res.status(429).json(jsonRpcError(null, -32001, "Too many failed attempts. Try again later."));
-          return false;
+      const authorize = (req, res, next) => {
+        const originCheck = validateOrigin(req, config);
+        if (!originCheck.ok) {
+          return res.status(403).json(jsonRpcError(null, -32001, `Forbidden: ${originCheck.reason}.`));
         }
+
+        const ip = getClientIp(req, config) || "unknown";
+        if (authManager.isLockedOut(ip)) {
+          return res.status(429).json(jsonRpcError(null, -32001, "Too many failed attempts. Try again later."));
+        }
+
         const authHeader = req.headers.authorization || "";
         const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
         if (bearerMatch) {
           if (authManager.verifyToken(bearerMatch[1].trim())) {
             authManager.recordSuccess(ip);
-            return true;
+            return next();
           }
           authManager.recordFail(ip);
           res.setHeader("WWW-Authenticate", 'Bearer realm="ptygate-mcp"');
-          res.status(401).json(jsonRpcError(null, -32001, "Unauthorized: invalid Bearer token."));
-          return false;
+          return res.status(401).json(jsonRpcError(null, -32001, "Unauthorized: invalid Bearer token."));
         }
+
         const sid = parseCookies(req).wt_session;
         if (sid && authManager.getSession(sid)) {
-          return true;
+          return next();
         }
+
         res.setHeader("WWW-Authenticate", 'Bearer realm="ptygate-mcp"');
-        res.status(401).json(jsonRpcError(null, -32001, "Unauthorized: provide Authorization: Bearer <TERMINAL_TOKEN>."));
-        return false;
+        return res.status(401).json(jsonRpcError(null, -32001, "Unauthorized: provide Authorization: Bearer <TERMINAL_TOKEN>."));
       };
 
-      const callTool = async (name, args = {}) => {
-        if (name === "exec") {
+      const getOwnedPty = (sessionId) => {
+        if (typeof sessionId !== "string" || !mcpPtys.has(sessionId)) return null;
+        return ptyManager.getPtyForSession(sessionId);
+      };
+
+      const toolHandlers = {
+        async exec(args) {
           if (typeof args.command !== "string" || !args.command.trim()) {
             return textResult("Missing required string parameter: command", true);
           }
@@ -275,10 +317,10 @@ export function createMcpModule(options = {}) {
             shell: config.shell,
             timeoutMs: args.timeoutMs,
           });
-          return textResult(result, Boolean(result.timedOut));
-        }
+          return textResult(result, Boolean(result.timedOut || result.spawnError));
+        },
 
-        if (name === "pty_open") {
+        pty_open(args) {
           if (!ptyManager.hasCapacity()) {
             return textResult("PTY capacity limit reached; close an existing session first.", true);
           }
@@ -288,24 +330,28 @@ export function createMcpModule(options = {}) {
           mcpPtys.add(sessionId);
           inst.onExitCallbacks.add(() => mcpPtys.delete(sessionId));
           return textResult({ sessionId, pid: inst.pid, cols: inst.cols, rows: inst.rows });
-        }
+        },
 
-        if (name === "pty_write") {
+        pty_write(args) {
           if (typeof args.sessionId !== "string" || typeof args.data !== "string") {
             return textResult("Missing required parameters: sessionId, data", true);
           }
-          const inst = ptyManager.getPtyForSession(args.sessionId);
+          const bytes = Buffer.byteLength(args.data, "utf8");
+          if (bytes > maxInputBytes) {
+            return textResult(`Input exceeds maxInputBytes (${maxInputBytes} bytes).`, true);
+          }
+          const inst = getOwnedPty(args.sessionId);
           if (!inst || inst.closed) return textResult(`PTY session not found or closed: ${args.sessionId}`, true);
           inst.clearTimers();
           inst.write(args.data);
-          return textResult({ ok: true, sessionId: args.sessionId, bytesWritten: Buffer.byteLength(args.data, "utf8") });
-        }
+          return textResult({ ok: true, sessionId: args.sessionId, bytesWritten: bytes });
+        },
 
-        if (name === "pty_read") {
+        pty_read(args) {
           if (typeof args.sessionId !== "string") {
             return textResult("Missing required parameter: sessionId", true);
           }
-          const inst = ptyManager.getPtyForSession(args.sessionId);
+          const inst = getOwnedPty(args.sessionId);
           if (!inst) return textResult(`PTY session not found: ${args.sessionId}`, true);
           return textResult({
             sessionId: args.sessionId,
@@ -313,42 +359,61 @@ export function createMcpModule(options = {}) {
             closed: inst.closed,
             output: inst.getReplayString(),
           });
-        }
+        },
 
-        if (name === "pty_resize") {
+        pty_resize(args) {
           if (typeof args.sessionId !== "string") {
             return textResult("Missing required parameter: sessionId", true);
           }
-          const inst = ptyManager.getPtyForSession(args.sessionId);
+          const inst = getOwnedPty(args.sessionId);
           if (!inst || inst.closed) return textResult(`PTY session not found or closed: ${args.sessionId}`, true);
           inst.resize(args.cols, args.rows);
           return textResult({ ok: true, sessionId: args.sessionId, cols: inst.cols, rows: inst.rows });
-        }
+        },
 
-        if (name === "pty_close") {
+        pty_close(args) {
           if (typeof args.sessionId !== "string") {
             return textResult("Missing required parameter: sessionId", true);
           }
-          const existed = Boolean(ptyManager.getPtyForSession(args.sessionId));
-          ptyManager.destroySessionPty(args.sessionId);
-          mcpPtys.delete(args.sessionId);
+          const existed = mcpPtys.has(args.sessionId) && Boolean(ptyManager.getPtyForSession(args.sessionId));
+          if (mcpPtys.has(args.sessionId)) {
+            ptyManager.destroySessionPty(args.sessionId);
+            mcpPtys.delete(args.sessionId);
+          }
           return textResult({ ok: existed, sessionId: args.sessionId });
-        }
+        },
 
-        if (name === "pty_list") {
+        pty_list() {
           const sessions = [];
           for (const sid of mcpPtys) {
             const inst = ptyManager.getPtyForSession(sid);
             if (inst) sessions.push({ sessionId: sid, pid: inst.pid, cols: inst.cols, rows: inst.rows, closed: inst.closed });
           }
           return textResult({ count: sessions.length, sessions });
-        }
+        },
 
-        if (name === "container_info") {
-          return textResult(await getContainerInfo(config));
-        }
-
-        return textResult(`Unknown tool: ${name}`, true);
+        async container_info() {
+          const [snapshot, cpuMax] = await Promise.all([
+            metricsCollector.getMetrics(),
+            readMetric("/sys/fs/cgroup/cpu.max"),
+          ]);
+          return textResult({
+            homeDir: config.homeDir,
+            shell: config.shell || "/bin/bash",
+            port: config.port,
+            pid: process.pid,
+            nodeVersion: process.version,
+            platform: process.platform,
+            arch: process.arch,
+            cpus: os.cpus()?.length || null,
+            uptimeSec: Math.floor(process.uptime()),
+            cpuMax,
+            cpuPercent: snapshot.cpuPercent,
+            memory: snapshot.memory,
+            memorySource: snapshot.memorySource,
+            filesystem: snapshot.filesystem,
+          });
+        },
       };
 
       const handleRpcMessage = async (msg, req, res) => {
@@ -356,13 +421,20 @@ export function createMcpModule(options = {}) {
           return { status: 400, body: jsonRpcError(msg?.id ?? null, -32600, "Invalid Request") };
         }
 
+        const headerSid = req.headers["mcp-session-id"];
+        if (typeof headerSid === "string" && mcpSessions.has(headerSid)) {
+          mcpSessions.get(headerSid).lastSeen = Date.now();
+        }
+
         if (msg.method === "notifications/initialized" || msg.id === undefined) {
           return { status: 202, body: null };
         }
 
         if (msg.method === "initialize") {
+          pruneSessions();
           const sessionId = crypto.randomBytes(16).toString("hex");
-          mcpSessions.set(sessionId, { createdAt: Date.now() });
+          const now = Date.now();
+          mcpSessions.set(sessionId, { createdAt: now, lastSeen: now });
           res.setHeader("Mcp-Session-Id", sessionId);
           return {
             status: 200,
@@ -387,19 +459,33 @@ export function createMcpModule(options = {}) {
           if (typeof toolName !== "string") {
             return { status: 200, body: jsonRpcError(msg.id, -32602, "Invalid params: missing tool name") };
           }
-          const result = await callTool(toolName, msg.params?.arguments ?? {});
+          const handler = Object.hasOwn(toolHandlers, toolName) ? toolHandlers[toolName] : null;
+          const result = handler
+            ? await handler(msg.params?.arguments ?? {})
+            : textResult(`Unknown tool: ${toolName}`, true);
           return { status: 200, body: jsonRpcResult(msg.id, result) };
         }
 
         return { status: 200, body: jsonRpcError(msg.id, -32601, `Method not found: ${msg.method}`) };
       };
 
-      const jsonParser = express.json({ limit: "256kb" });
+      const rawJsonParser = express.json({ limit: "256kb" });
+      const jsonParser = (req, res, next) => {
+        rawJsonParser(req, res, (err) => {
+          if (!err) return next();
+          if (err.type === "entity.too.large" || err.status === 413) {
+            return res.status(413).json(jsonRpcError(null, -32000, "Payload too large"));
+          }
+          return res.status(400).json(jsonRpcError(null, -32700, "Parse error: invalid JSON payload"));
+        });
+      };
 
-      http.route("POST", "/mcp", jsonParser, async (req, res) => {
-        if (!authorize(req, res)) return;
+      http.route("POST", "/mcp", authorize, jsonParser, async (req, res) => {
         const payload = req.body;
         if (Array.isArray(payload)) {
+          if (!payload.length) {
+            return res.status(400).json(jsonRpcError(null, -32600, "Invalid Request: empty batch"));
+          }
           const responses = [];
           for (const item of payload) {
             const outcome = await handleRpcMessage(item, req, res);
@@ -413,13 +499,11 @@ export function createMcpModule(options = {}) {
         return res.status(outcome.status).json(outcome.body);
       });
 
-      http.route("GET", "/mcp", (req, res) => {
-        if (!authorize(req, res)) return;
+      http.route("GET", "/mcp", authorize, (_req, res) => {
         res.status(405).setHeader("Allow", "POST, DELETE").type("text/plain").send("Use POST /mcp for JSON-RPC requests.");
       });
 
-      http.route("DELETE", "/mcp", (req, res) => {
-        if (!authorize(req, res)) return;
+      http.route("DELETE", "/mcp", authorize, (req, res) => {
         const sid = req.headers["mcp-session-id"];
         if (typeof sid === "string") mcpSessions.delete(sid);
         res.status(204).end();

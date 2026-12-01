@@ -13,9 +13,11 @@ function createTestConfig() {
     host: "127.0.0.1",
     ipMode: "any",
     allowedIps: [],
+    trustProxy: false,
     token: "test-token-1234567890",
     sessionTtlMs: 60_000,
     secureCookie: false,
+    maxInputBytes: 64 * 1024,
     shell: "/bin/bash",
     homeDir: process.cwd(),
   };
@@ -97,7 +99,7 @@ async function startTestServer(options = {}) {
     async close() {
       await host.close();
       await new Promise((resolve) => server.close(resolve));
-      clearInterval(authManager.cleanupTimer);
+      authManager.close();
     },
   };
 }
@@ -108,7 +110,7 @@ async function postMcp(baseUrl, body, token = "test-token-1234567890", extraHead
   const res = await fetch(`${baseUrl}/mcp`, {
     method: "POST",
     headers,
-    body: JSON.stringify(body),
+    body: typeof body === "string" ? body : JSON.stringify(body),
   });
   const text = await res.text();
   return {
@@ -118,14 +120,31 @@ async function postMcp(baseUrl, body, token = "test-token-1234567890", extraHead
   };
 }
 
-test("MCP endpoint enforces Bearer auth", async () => {
+test("MCP endpoint enforces Bearer auth, Origin validation, and JSON parse errors", async () => {
   const srv = await startTestServer();
   try {
     const unauth = await postMcp(srv.baseUrl, { jsonrpc: "2.0", id: 1, method: "ping" }, null);
     assert.equal(unauth.status, 401);
 
+    // Unauthenticated malformed JSON must fail with 401 before parsing JSON.
+    const unauthBadJson = await postMcp(srv.baseUrl, "{broken", null);
+    assert.equal(unauthBadJson.status, 401);
+
     const wrong = await postMcp(srv.baseUrl, { jsonrpc: "2.0", id: 1, method: "ping" }, "wrong-token-123456");
     assert.equal(wrong.status, 401);
+
+    const crossOrigin = await postMcp(srv.baseUrl, { jsonrpc: "2.0", id: 1, method: "ping" }, "test-token-1234567890", {
+      origin: "https://evil.example",
+    });
+    assert.equal(crossOrigin.status, 403);
+
+    const badJson = await postMcp(srv.baseUrl, "{not-valid-json");
+    assert.equal(badJson.status, 400);
+    assert.equal(badJson.json.error.code, -32700);
+
+    const emptyBatch = await postMcp(srv.baseUrl, []);
+    assert.equal(emptyBatch.status, 400);
+    assert.equal(emptyBatch.json.error.code, -32600);
 
     const ok = await postMcp(srv.baseUrl, { jsonrpc: "2.0", id: 1, method: "ping" });
     assert.equal(ok.status, 200);
@@ -166,7 +185,7 @@ test("MCP initialize, tools/list, and healthz work", async () => {
   }
 });
 
-test("MCP exec, PTY lifecycle, and container_info tools work", async () => {
+test("MCP exec, PTY lifecycle, ownership isolation, and container_info tools work", async () => {
   const srv = await startTestServer({
     execImpl: async (command, opts) => ({
       exitCode: 0,
@@ -178,6 +197,16 @@ test("MCP exec, PTY lifecycle, and container_info tools work", async () => {
     }),
   });
   try {
+    // Non-MCP browser PTY must not be controllable by MCP pty_* tools.
+    srv.ptyManager.createPty("browser-session-id", 80, 24);
+    const foreignRead = await postMcp(srv.baseUrl, {
+      jsonrpc: "2.0",
+      id: 9,
+      method: "tools/call",
+      params: { name: "pty_read", arguments: { sessionId: "browser-session-id" } },
+    });
+    assert.equal(foreignRead.json.result.isError, true);
+
     const execRes = await postMcp(srv.baseUrl, {
       jsonrpc: "2.0",
       id: 10,

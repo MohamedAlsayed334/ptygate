@@ -1,9 +1,11 @@
 import crypto from "node:crypto";
 import { normalizeIp } from "./ip_policy.js";
 
+const MAX_SESSIONS = 1_000;
+const MAX_TRACKED_FAIL_IPS = 10_000;
+
 /**
  * Decode percent-encoded components safely without throwing URIError.
- * Malformed sequences like "%E0%A4%A" will return the raw value instead of crashing.
  */
 export function safeDecodeComponent(value) {
   try {
@@ -14,18 +16,18 @@ export function safeDecodeComponent(value) {
 }
 
 /**
- * Parse Cookie header safely.
- * Returns an object map of key-value pairs.
+ * Parse Cookie header safely into a null-prototype map.
  */
 export function parseCookies(req) {
-  const out = {};
-  const header = req.headers?.cookie;
+  const out = Object.create(null);
+  const header = req?.headers?.cookie;
   if (!header) return out;
 
   for (const part of header.split(";")) {
     const i = part.indexOf("=");
     if (i === -1) continue;
     const name = part.slice(0, i).trim();
+    if (!name || name === "__proto__" || name === "constructor" || name === "prototype") continue;
     const val = part.slice(i + 1).trim();
     out[name] = safeDecodeComponent(val);
   }
@@ -33,15 +35,13 @@ export function parseCookies(req) {
 }
 
 /**
- * Constant-time comparison between given token and configured target token.
- * Prevents timing attacks.
+ * Constant-time comparison between given token and target token.
  */
 export function tokenMatches(given, targetToken) {
   const a = Buffer.from(String(given ?? ""));
   const b = Buffer.from(String(targetToken ?? ""));
 
   if (a.length !== b.length) {
-    // Perform dummy comparison to keep timing uniform
     crypto.timingSafeEqual(b, b);
     return false;
   }
@@ -49,10 +49,7 @@ export function tokenMatches(given, targetToken) {
 }
 
 /**
- * Generate Set-Cookie header value conforming to Protocol v1 spec.
- * @param {string} sid
- * @param {number} maxAgeMs
- * @param {boolean} secure
+ * Generate Set-Cookie header value for wt_session.
  */
 export function formatSessionCookie(sid, maxAgeMs, secure = false) {
   const maxAgeSec = Math.max(0, Math.floor(maxAgeMs / 1000));
@@ -70,6 +67,13 @@ export function formatSessionCookie(sid, maxAgeMs, secure = false) {
 }
 
 /**
+ * Format Set-Cookie header value that immediately clears wt_session.
+ */
+export function formatClearSessionCookie(secure = false) {
+  return `wt_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${secure ? "; Secure" : ""}`;
+}
+
+/**
  * In-memory Session Store and Brute-force Lockout Manager.
  */
 export class AuthManager {
@@ -83,7 +87,6 @@ export class AuthManager {
     this.maxFails = 10;
     this.lockoutMs = 15 * 60 * 1000; // 15 mins
 
-    // Cleanup expired sessions every 10 minutes
     this.cleanupTimer = setInterval(() => {
       this.purgeExpiredSessions();
     }, 10 * 60 * 1000);
@@ -97,10 +100,21 @@ export class AuthManager {
         this.sessions.delete(sid);
       }
     }
+    for (const [ip, entry] of this.loginFails) {
+      if (entry.until && entry.until <= now) {
+        this.loginFails.delete(ip);
+      }
+    }
   }
 
   createSession() {
-    // Generate at least 32 random bytes (64 hex characters)
+    if (this.sessions.size >= MAX_SESSIONS) {
+      this.purgeExpiredSessions();
+      if (this.sessions.size >= MAX_SESSIONS) {
+        const oldest = this.sessions.keys().next().value;
+        if (oldest) this.sessions.delete(oldest);
+      }
+    }
     const sid = crypto.randomBytes(32).toString("hex");
     const now = Date.now();
     this.sessions.set(sid, { created: now, seen: now });
@@ -111,11 +125,12 @@ export class AuthManager {
     if (!sid) return null;
     const s = this.sessions.get(sid);
     if (!s) return null;
-    if (Date.now() - s.seen > this.config.sessionTtlMs) {
+    const now = Date.now();
+    if (now - s.seen > this.config.sessionTtlMs) {
       this.sessions.delete(sid);
       return null;
     }
-    s.seen = Date.now();
+    s.seen = now;
     return s;
   }
 
@@ -139,10 +154,22 @@ export class AuthManager {
 
   recordFail(rawIp) {
     const ip = normalizeIp(rawIp) || "unknown";
-    const entry = this.loginFails.get(ip) || { count: 0, until: 0 };
+    const now = Date.now();
+    let entry = this.loginFails.get(ip);
+    if (entry && entry.until && entry.until <= now) {
+      this.loginFails.delete(ip);
+      entry = null;
+    }
+    if (!entry) {
+      if (this.loginFails.size >= MAX_TRACKED_FAIL_IPS) {
+        const oldest = this.loginFails.keys().next().value;
+        if (oldest) this.loginFails.delete(oldest);
+      }
+      entry = { count: 0, until: 0 };
+    }
     entry.count += 1;
     if (entry.count >= this.maxFails) {
-      entry.until = Date.now() + this.lockoutMs;
+      entry.until = now + this.lockoutMs;
     }
     this.loginFails.set(ip, entry);
   }
