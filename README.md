@@ -9,6 +9,7 @@ Deploy it anywhere Node.js `>=20` runs (local machine, VPS, Docker, PaaS, or man
 - **Web Terminal (`/`)** — Browser shell via `xterm.js` + WebSockets with session resume, multi-tab protection, clipboard helpers, and live resource metrics.
 - **MCP Server (`/mcp`)** — Streamable HTTP [Model Context Protocol](https://modelcontextprotocol.io/) endpoint so AI agents can run commands and manage PTY sessions using `TERMINAL_TOKEN`.
 - **9router Gateway (`/9router/`)** — Automatically installs/updates the latest [9router](https://github.com/decolua/9router) package from npm into `$HOME/.ptygate/ninerouter/`, runs it on loopback, and proxies `/9router/*` (API + dashboard + WebSockets).
+- **VPN (`/vpn/`)** — Userspace WireGuard profiles via [wireproxy](https://github.com/windtf/wireproxy): paste a WireGuard config, start/stop/restart it from the web UI, and optionally sync it into 9router as a strict proxy pool bound to a provider (e.g. OpenCode Free). No root, no TUN device, works in restricted containers.
 
 ---
 
@@ -70,6 +71,9 @@ If 9router fails to install or start, the web terminal and `/mcp` remain online 
 | `NINEROUTER_INITIAL_PASSWORD` | Auto-generated | Dashboard password used on first 9router startup. |
 | `NINEROUTER_PUBLIC_URL` | Derived | Optional public origin printed in startup log hints. |
 | `NINEROUTER_MAX_OLD_SPACE_MB` | `384` (small container) / `512` | Optional V8 heap cap in MB for the 9router child process. |
+| `VPN_WIREPROXY_BIN` | Auto-installed | Existing wireproxy binary to use instead of downloading one. |
+| `VPN_WIREPROXY_VERSION` | `1.1.3` | Pinned wireproxy release (checksum-verified before install). |
+| `VPN_SKIP_UPDATE` | `0` | Set to `1` to reuse the installed wireproxy binary as-is. |
 
 See [`.env.example`](.env.example) for full descriptions.
 
@@ -83,7 +87,8 @@ See [`.env.example`](.env.example) for full descriptions.
 | `POST /mcp`, `GET /mcp/healthz` | `Bearer <TERMINAL_TOKEN>` | MCP server |
 | `/9router/v1/*` | `Bearer <9router API token>` | OpenAI/Anthropic/Gemini-compatible AI endpoints |
 | `/9router/dashboard` | 9router dashboard password | Web management dashboard |
-| `GET /9router/healthz`, `GET /healthz` | None | Health checks |
+| `/vpn`, `GET /vpn/api/profiles`, `POST /vpn/api/profiles/:id/start|stop|restart|test|sync9router` | `TERMINAL_TOKEN` session | VPN profile management (WireGuard via wireproxy) |
+| `GET /vpn/healthz`, `GET /9router/healthz`, `GET /healthz` | None | Health checks |
 
 ---
 
@@ -92,3 +97,4 @@ See [`.env.example`](.env.example) for full descriptions.
 - [**Web Terminal & Reverse Proxy Guide (`docs/terminal.md`)**](docs/terminal.md)
 - [**MCP Server User & Client Setup Guide (`docs/mcp.md`)**](docs/mcp.md)
 - [**9router Gateway & Client Setup (`docs/9router.md`)**](docs/9router.md)
+- [**VPN (`/vpn/`) — WireGuard profiles via wireproxy and 9router sync (`docs/vpn.md`)**](docs/vpn.md)

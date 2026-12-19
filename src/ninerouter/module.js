@@ -356,6 +356,13 @@ export function createNinerouterModule({
           }),
         };
 
+        // Publish the loopback port so sibling modules (e.g. /vpn 9router sync)
+        // can reach the managed gateway without guessing a free port.
+        await writePrivateFile(
+          path.join(installDir, "port.json"),
+          `${JSON.stringify({ port, updatedAt: new Date().toISOString() }, null, 2)}\n`,
+        ).catch(() => {});
+
         child.once("exit", (code, signal) => {
           if (!shuttingDown && active?.child === child) {
             startupError = new Error(`9router exited unexpectedly (code ${code}, signal ${signal})`);

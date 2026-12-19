@@ -5,13 +5,14 @@ import { logger } from "./logger.js";
 import { createTerminalModule } from "./terminal/module.js";
 import { createNinerouterModule } from "./ninerouter/module.js";
 import { createMcpModule } from "./mcp/module.js";
+import { createVpnModule } from "./vpn/module.js";
 
 /** Build the host app and register explicitly-owned application modules. */
 export async function createModuleHost(
   config,
   services,
   rootDir,
-  modules = [createTerminalModule(), createMcpModule(), createNinerouterModule()],
+  modules = [createTerminalModule(), createMcpModule(), createNinerouterModule(), createVpnModule()],
 ) {
   const app = express();
   const reservedPrefixes = new Map([["/healthz", "host"]]);

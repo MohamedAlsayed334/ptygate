@@ -63,6 +63,11 @@ const services = {
         normalizeIp,
       };
     }
+    if (id === "vpn") {
+      return {
+        authManager,
+      };
+    }
     return {};
   },
 };

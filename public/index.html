@@ -56,6 +56,8 @@
       .brand-sub { color: var(--muted); font-weight: 400; }
       .status-group { display: flex; align-items: center; gap: 9px; }
       .toolbar { display: flex; align-items: center; gap: 8px; }
+      .toolbar a.btn { font: inherit; color: var(--text); background: #182231; border: 1px solid var(--line); border-radius: 6px; padding: 7px 11px; cursor: pointer; text-decoration: none; }
+      .toolbar a.btn:hover { background: #243246; border-color: #3a4b62; }
       .logout-form { margin: 0; }
       .shell-card { flex: 1 1 auto; min-height: 0; margin: 12px 14px 14px; padding: 8px 8px 4px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 14px 42px #0005; }
       #wrap { height: 100%; min-height: 0; }
@@ -88,6 +90,8 @@
         <button id="copy" type="button" title="Copy selected text (Ctrl/Cmd+Shift+C)">Copy</button>
         <button id="paste" type="button" title="Paste from clipboard (Ctrl/Cmd+Shift+V)">Paste</button>
         <button id="reconnect" type="button">Reconnect</button>
+        <a class="btn" href="/vpn" title="Manage WireGuard VPN profiles">VPN</a>
+        <a class="btn" href="/9router/dashboard" title="Open the 9router dashboard">9router</a>
         <form class="logout-form" method="post" action="/logout">
           <button type="submit">Log out</button>
         </form>

@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>vpn · ptygate</title>
+    <style>
+      :root {
+        --bg: #080c12; --bar: #101722; --panel: #0e151f; --line: #243143;
+        --text: #e1e9f2; --muted: #8391a4;
+        --ok: #49dba1; --warn: #f4c76b; --bad: #ff7285;
+      }
+      * { box-sizing: border-box; }
+      html, body { margin: 0; }
+      body {
+        background: var(--bg); color: var(--text);
+        font: 13px/1.45 Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        min-height: 100vh; display: flex; flex-direction: column;
+      }
+      header {
+        display: flex; align-items: center; gap: 10px; padding: 10px 16px;
+        background: linear-gradient(180deg, #131c28, var(--bar)); border-bottom: 1px solid var(--line);
+      }
+      .brand { font-weight: 700; letter-spacing: .02em; }
+      .brand-sub { color: var(--muted); font-weight: 400; }
+      .spacer { flex: 1; }
+      button, .btn {
+        font: inherit; color: var(--text); background: #182231; border: 1px solid var(--line);
+        border-radius: 6px; padding: 7px 11px; cursor: pointer; text-decoration: none; display: inline-block;
+      }
+      button:hover, .btn:hover { background: #243246; border-color: #3a4b62; }
+      button:disabled { opacity: .5; cursor: wait; }
+      button.danger:hover { border-color: var(--bad); color: var(--bad); }
+      button.primary { border-color: var(--ok); }
+      button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px solid var(--ok); outline-offset: 2px; }
+      main { width: min(980px, 100%); margin: 0 auto; padding: 16px; display: flex; flex-direction: column; gap: 14px; }
+      .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+      .card h2 { margin: 0 0 8px; font-size: 14px; }
+      .muted { color: var(--muted); }
+      .ok { color: var(--ok); } .warn { color: var(--warn); } .bad { color: var(--bad); }
+      .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); display: inline-block; }
+      .dot.on { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+      .dot.off { background: var(--bad); } .dot.busy { background: var(--warn); }
+      #banner { display: none; padding: 10px 16px; background: #2a1f00; color: var(--warn); border-bottom: 1px solid #4a3800; }
+      #banner.show { display: block; }
+      label { display: block; margin: 10px 0 4px; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .08em; }
+      input[type="text"], textarea {
+        width: 100%; background: #0d141e; border: 1px solid var(--line); border-radius: 8px;
+        color: var(--text); padding: 9px 11px; font: inherit;
+      }
+      textarea { min-height: 130px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; resize: vertical; }
+      .checks { display: flex; flex-wrap: wrap; gap: 16px; margin: 12px 0; }
+      .checks label { display: flex; align-items: center; gap: 6px; text-transform: none; letter-spacing: 0; font-size: 13px; color: var(--text); margin: 0; }
+      .profile-head { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+      .profile-name { font-weight: 700; font-size: 14px; }
+      .meta { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 8px 0; color: var(--muted); font-size: 12px; }
+      .meta code { color: var(--text); font-variant-numeric: tabular-nums; }
+      .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+      .actions form { display: inline; }
+      details { margin-top: 10px; }
+      summary { cursor: pointer; color: var(--muted); }
+      pre.logs {
+        margin: 8px 0 0; padding: 10px; max-height: 220px; overflow: auto;
+        background: #0d141e; border: 1px solid var(--line); border-radius: 8px;
+        font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; word-break: break-word;
+      }
+      .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+      @media (max-width: 640px) { .brand { display: none; } main { padding: 10px; } }
+    </style>
+  </head>
+  <body>
+    <header>
+      <span class="brand">ptygate <span class="brand-sub">/ vpn</span></span>
+      <span class="spacer"></span>
+      <a class="btn" href="/">Terminal</a>
+      <a class="btn" href="/9router/dashboard">9router</a>
+      <form method="post" action="/logout" style="margin:0"><button type="submit">Log out</button></form>
+    </header>
+    <div id="banner" role="alert"></div>
+    <main>
+      <section class="card" aria-label="wireproxy status">
+        <div class="row">
+          <strong>wireproxy</strong>
+          <span id="install-status" class="muted">checking…</span>
+          <span class="spacer"></span>
+          <button id="install-btn" type="button">Install / retry</button>
+        </div>
+        <p class="muted" style="margin:8px 0 0">
+          Userspace WireGuard: no root, no TUN device. Each profile exposes a local
+          <code>HTTP</code> + <code>SOCKS5</code> proxy on <code>127.0.0.1</code> only.
+        </p>
+      </section>
+
+      <section class="card" aria-label="Add VPN profile">
+        <h2>Add VPN profile</h2>
+        <form id="add-form">
+          <label for="name">Name</label>
+          <input id="name" type="text" required maxlength="64" placeholder="e.g. Proton NL #12" autocomplete="off" />
+          <label for="config">WireGuard config</label>
+          <textarea id="config" required spellcheck="false" placeholder="[Interface]&#10;Address = 10.2.0.2/32&#10;PrivateKey = …&#10;&#10;[Peer]&#10;PublicKey = …&#10;AllowedIPs = 0.0.0.0/0, ::/0&#10;Endpoint = host:51820"></textarea>
+          <div class="checks">
+            <label><input id="auto-start" type="checkbox" /> Start on boot</label>
+            <label><input id="sync9" type="checkbox" checked /> Sync to 9router (pool + bind OpenCode)</label>
+            <label><input id="start-now" type="checkbox" checked /> Start now</label>
+          </div>
+          <button class="primary" type="submit" id="add-btn">Add profile</button>
+          <span id="add-status" class="muted" role="status"></span>
+        </form>
+      </section>
+
+      <section id="profiles" aria-label="VPN profiles"></section>
+      <p id="empty" class="muted" style="text-align:center">Loading profiles…</p>
+    </main>
+    <script src="/vpn/assets/vpn.js"></script>
+  </body>
+</html>
